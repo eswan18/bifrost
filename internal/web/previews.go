@@ -402,6 +402,28 @@ func (h *Handlers) PreviewJSON(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
+		// No namespace. Usually that is "no such preview", or one whose
+		// create has not got that far yet, and the caller that just asked
+		// for it (`bif preview up`) reads a 404 as "keep waiting". But a
+		// create can also have FAILED before it made a namespace, most often
+		// because no repository has the branch, and then there will never be
+		// one: without this the caller waits out its whole timeout on a
+		// preview that is not coming. So while nothing is in flight for the
+		// tag, a recorded early failure is answered as a failed preview,
+		// which every client already knows how to report.
+		tag := r.PathValue("tag")
+		if h.Orch != nil && !h.Orch.Busy(tag) {
+			if failure, ok := h.Orch.EarlyFailure(tag); ok {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(previewapi.Record{
+					Tag:    tag,
+					Branch: failure.Branch,
+					Phase:  "failed",
+					Error:  failure.Message,
+				})
+				return
+			}
+		}
 		writeJSONError(w, http.StatusNotFound, "unknown preview")
 		return
 	}

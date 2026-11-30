@@ -28,6 +28,9 @@ type orchestration interface {
 	Down(ctx context.Context, tag string) error
 	Busy(tag string) bool
 	BusyTags() []string
+	// EarlyFailure is why the last Up for tag ended, when it ended before a
+	// namespace existed to record it on. See PreviewJSON.
+	EarlyFailure(tag string) (preview.EarlyFailure, bool)
 }
 
 // asyncOrchestrationTimeout bounds the detached goroutine that actually runs

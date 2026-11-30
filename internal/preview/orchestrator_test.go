@@ -3793,3 +3793,60 @@ func TestUpStepAnnotationFailureDoesNotFailTheRun(t *testing.T) {
 		t.Errorf("bifrost/step = %q, want empty — every step write failed and only the final ready write (unaffected by annotateStepErr) should have landed", ns.annotations["bifrost/step"])
 	}
 }
+
+// ---- Up: a failure before the namespace exists ---------------------------------
+
+// A branch no previewable repository has ends Up before any namespace is
+// made. The failure must be findable afterwards, or the caller that started
+// the Up, which only ever polls for the tag, waits for a preview that is not
+// coming.
+func TestUpRemembersAFailureFromBeforeTheNamespace(t *testing.T) {
+	d := newTwoMemberDeps(t)
+	d.github.members = map[string]bool{} // the branch is in no repository
+
+	if _, ok := d.orch.EarlyFailure("gone"); ok {
+		t.Fatal("an early failure was reported before any Up ran")
+	}
+	err := d.orch.Up(context.Background(), "gone", UpOptions{})
+	if err == nil || !strings.Contains(err.Error(), `no previewable repository has a branch named "gone"`) {
+		t.Fatalf("Up error = %v", err)
+	}
+	failure, ok := d.orch.EarlyFailure("gone")
+	if !ok {
+		t.Fatal("Up failed before the namespace and left nothing to report")
+	}
+	if failure.Branch != "gone" || failure.Message != err.Error() {
+		t.Errorf("failure = %+v, want the branch and Up's own message", failure)
+	}
+	if d.orch.Busy("gone") {
+		t.Error("the tag is still claimed after Up returned")
+	}
+
+	// The next Up for the tag starts clean: once the branch exists and the
+	// namespace is made, the old failure is gone, and a later failure is the
+	// namespace's to record, not this map's.
+	d.github.members = map[string]bool{"footstrike-api": true, "footstrike-dashboard": true}
+	if err := d.orch.Up(context.Background(), "gone", UpOptions{}); err != nil {
+		t.Fatalf("second Up: %v", err)
+	}
+	if _, ok := d.orch.EarlyFailure("gone"); ok {
+		t.Error("the early failure outlived a successful Up")
+	}
+}
+
+// Down clears it too, so tearing a tag down does not leave a stale failure
+// answering for it.
+func TestDownClearsAnEarlyFailure(t *testing.T) {
+	d := newTwoMemberDeps(t)
+	d.github.members = map[string]bool{}
+	_ = d.orch.Up(context.Background(), "gone", UpOptions{})
+	if _, ok := d.orch.EarlyFailure("gone"); !ok {
+		t.Fatal("setup: no early failure recorded")
+	}
+	if err := d.orch.Down(context.Background(), "gone"); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+	if _, ok := d.orch.EarlyFailure("gone"); ok {
+		t.Error("the early failure outlived Down")
+	}
+}
