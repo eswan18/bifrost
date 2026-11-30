@@ -1198,13 +1198,19 @@ That's it — no Go code, no new bifrost endpoint, no orchestrator change.
   bifrost's logs: the POST already returned `202`, so what you see is your tag
   sitting there against somebody else's branch. Rename your branch or tear
   their preview down; see "Two branches can derive the same tag" above.
-- **A haruspex preview sends real notifications.** Its registry entry
-  deliberately does *not* override `PUBSUB_TOPIC`, so a preview inherits
-  staging's topic and anything downstream of it fires for real. This is a
-  decision, not an oversight — it was accepted rather than hold up onboarding,
-  and comms#6 tracks giving previews their own topic. The registry entry says
-  so in a comment; don't "fix" it silently, and do know it before previewing a
-  branch that generates notifications in a loop.
+- **A haruspex preview cannot send notifications**, though it tries. Its
+  registry entry does not override `PUBSUB_TOPIC`, so a preview inherits
+  staging's topic and publishes to it; but a preview's pods run in their own
+  namespace, whose service account has no workload-identity link to a Google
+  service account allowed to publish there. Pub/Sub refuses with
+  `403 PERMISSION_DENIED`, and the app reports the failure (the admin's
+  one-to-one email says "Failed to send email"; adding a member or a prop
+  succeeds and logs the error). Checked on 2026-11-30 with two previews, one
+  on each side of haruspex's change of publisher. This document used to say
+  the opposite, that previews send real mail; nobody had tried. So mail
+  cannot be tested on a preview: use staging. If previews are ever given an
+  identity that can publish, they will mail real people on staging's topic
+  unless they also get a topic of their own (comms#6).
 - **A stuck `creating` phase** (e.g. bifrost restarted mid-create) recovers
   by re-running `bif preview up <branch>` — safe, since every stage is
   idempotent, and cheap, since a member whose commit already has an image

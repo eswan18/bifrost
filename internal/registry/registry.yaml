@@ -81,11 +81,13 @@ haruspex:
       SENTRY_DSN: ""
     # Two keys are deliberately absent:
     #
-    # PUBSUB_TOPIC -- previews inherit staging's topic and therefore fire
-    # REAL notifications. That is a decision, not an oversight: the owner
-    # accepted it rather than hold up onboarding, and comms#6 tracks giving
-    # previews their own topic. If you are here because a preview sent
-    # somebody a message, that issue is the fix.
+    # PUBSUB_TOPIC -- previews inherit staging's topic and try to publish to
+    # it, but are refused (403): a preview namespace's service account has no
+    # workload-identity link to one that may publish. So a preview sends no
+    # notifications today (checked 2026-11-30; this comment used to claim the
+    # opposite). If previews are ever given such an identity they WILL mail
+    # real people through staging's topic, unless they also get their own
+    # (comms#6). Decide that before granting it.
     #
     # ENV -- needs no override. haruspex's staging value is already what a
     # preview wants, and the cascade keeps an app's own staging ConfigMap
