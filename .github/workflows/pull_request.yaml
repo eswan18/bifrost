@@ -1,7 +1,13 @@
 name: PR checks
 
+# Also on pushes to main, which is what makes the caches work: a pull request
+# can restore a cache saved by its own branch or by main, never one saved by
+# another pull request. With no run on main every pull request compiled the
+# whole module from nothing (go vet alone took most of a minute).
 on:
   pull_request:
+    branches: [main]
+  push:
     branches: [main]
 
 jobs:

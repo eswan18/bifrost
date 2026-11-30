@@ -10,7 +10,7 @@ steps:
         docker buildx create --use --driver docker-container
         docker buildx build \
           --cache-from type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/bifrost:buildcache \
-          --cache-to type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/bifrost:buildcache,mode=max \
+          --cache-to type=registry,ref=us-central1-docker.pkg.dev/ethans-services/containers/bifrost:buildcache,mode=max,compression=zstd,force-compression=true \
           -t us-central1-docker.pkg.dev/ethans-services/containers/bifrost:$SHORT_SHA \
           --push \
           .

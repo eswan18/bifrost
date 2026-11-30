@@ -1,3 +1,5 @@
+# Agent worktrees: whole copies of this repository.
+.claude
 .git
 .github
 node_modules
