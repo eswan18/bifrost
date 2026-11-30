@@ -59,20 +59,22 @@ haruspex:
     # A bundled JS entry point, not a CLI -- the same "what does THIS image
     # actually have" question footstrike-api's bare `alembic` and identity's
     # absolute `/app/auth-service` each answer differently. haruspex's
-    # runner image carries neither kysely-ctl nor tsx, so there is no
-    # migration CLI to invoke; haruspex#168 added an esbuild bundle at
-    # /app/migrate/index.js precisely so the initContainer has something
-    # `node` can run with no dev dependencies present. Check the image before
-    # "simplifying" this into a package script.
+    # server is a Go binary (since haruspex#294), but its migrations are
+    # still kysely's, so the image keeps a Node runtime for this one job
+    # and carries neither kysely-ctl nor tsx: there is no migration CLI to
+    # invoke. haruspex#168 added an esbuild bundle at /app/migrate/index.js
+    # precisely so the initContainer has something `node` can run with no
+    # dev dependencies present. Check the image before "simplifying" this
+    # into a package script.
     migrate: ["node", "/app/migrate/index.js"]
     env:
       APP_BASE_URL: "{{ url self }}"
       IDP_BASE_URL: "{{ internalUrl identity }}"
       IDP_PUBLIC_URL: "{{ url identity }}"
       # Deliberately empty, and deliberately NOT in required: (which rejects
-      # an empty value by design). All three of haruspex's Sentry configs
-      # read `dsn: process.env.SENTRY_DSN || undefined`, so an empty string
-      # disables the SDK. Without this override the key would fall through to
+      # an empty value by design). haruspex's Go server treats an empty
+      # SENTRY_DSN as "Sentry off" (as its Next predecessor's three Sentry
+      # configs did). Without this override the key would fall through to
       # haruspex's own staging ConfigMap and every preview would report its
       # errors into STAGING's Sentry project, mixing throwaway branch noise
       # into the signal someone actually watches.
