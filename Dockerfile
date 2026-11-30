@@ -46,7 +46,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o bifrost ./cmd/bifrost
+# -s -w leaves out the symbol table and debug information: a smaller binary
+# to push and pull, with panics still printing their stack traces. They are
+# linker flags, so they do not change what the precompile layer above caches.
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w" -o bifrost ./cmd/bifrost
 
 # Runtime
 FROM alpine:latest
