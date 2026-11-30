@@ -49,7 +49,13 @@ var ErrTagCollision = errors.New("preview: this preview tag already belongs to a
 // buildPollInterval is how often Up polls Cloud Build for a preview build's
 // status. A var (not a const) so tests can shrink it instead of waiting on
 // the real interval.
-var buildPollInterval = 10 * time.Second
+//
+// It was 10s, on the reasoning that a build takes minutes. A warm build now
+// takes about seventy seconds, and this interval is dead time between the
+// build finishing and Up moving on: five seconds on average and up to ten,
+// on every preview of every service. At 3s a build costs twenty-odd status
+// reads, against a Cloud Build quota counted in hundreds a minute.
+var buildPollInterval = 3 * time.Second
 
 // podReadyTimeout bounds Up's final wait for the applied manifests' pods to
 // actually come up. Five minutes covers a cold-node image pull plus a
@@ -59,7 +65,7 @@ var buildPollInterval = 10 * time.Second
 // the caller's own ceiling fires.
 //
 // podPollInterval is how often that wait re-lists the namespace's pods.
-// Deliberately tighter than buildPollInterval's 10s: a build takes minutes
+// Tighter than buildPollInterval: a build takes a minute or more
 // and a poll costs a Cloud Build API call, whereas pods flip to ready in
 // seconds and this poll is what stands between a finished preview and the
 // user being told about it. 60 List calls over the full bound is nothing
