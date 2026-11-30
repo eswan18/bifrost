@@ -132,6 +132,30 @@ answer 404 for a preview that doesn't exist — synthesizing there would turn
 every in-flight teardown into a 200 and let a `DELETE` proceed against a
 preview that is already gone.
 
+### A create that fails before it makes a namespace
+
+`Up` runs detached from the request that started it, and every failure after
+`EnsureNamespace` is written to the namespace's annotations, which is where
+the API and `bif preview up` read it. A failure **before** that point had
+nowhere to go: it was logged, the tag never came to exist, and
+`bif preview up`, which reads a 404 as "not created yet", polled in silence
+until its thirty-minute timeout. The commonest cause is a branch no
+previewable repository has: deleted when its pull request merged, never
+pushed, or mistyped.
+
+So the orchestrator remembers the last such failure per tag, in memory, for
+thirty minutes or until the next `Up` or `Down` for that tag
+(`Orchestrator.EarlyFailure`). `GET /api/previews/{tag}` answers with a
+`failed` record carrying the message when there is no namespace, nothing is
+in flight for the tag, and a failure is remembered; otherwise it 404s as
+before. `DELETE` is unaffected: it uses the namespace lookup directly, so it
+still answers 404 for a preview that does not exist. The list does not show
+these: there is no preview to list.
+
+It is in memory on purpose. It only has to outlive the request waiting on it,
+and a restart of bifrost in that window costs one unexplained timeout, which
+is what every such failure cost before.
+
 Preview apps are reachable at `{app}-<tag>.preview.footstrike.run`,
 tailnet-only via the same shared `staging-ingress` Tailscale LB + `nginx`
 ingress class staging uses.

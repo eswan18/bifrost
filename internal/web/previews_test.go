@@ -13,6 +13,7 @@ import (
 
 	"github.com/eswan18/bifrost/internal/auth"
 	"github.com/eswan18/bifrost/internal/kube"
+	"github.com/eswan18/bifrost/internal/preview"
 	"github.com/eswan18/bifrost/internal/previewapi"
 )
 
@@ -1575,5 +1576,51 @@ func TestPreviewsNavBadgeConditional(t *testing.T) {
 	}
 	if strings.Contains(body, `Previews<span class="tab-count">`) {
 		t.Error("previews nav badge should not render on other tabs (would require an extra namespace list)")
+	}
+}
+
+// A create that failed before it made a namespace (no repository has the
+// branch) is answered as a failed preview, not a 404: a 404 is what
+// `bif preview up` reads as "not created yet", and it would wait out its
+// whole timeout.
+func TestPreviewJSONReportsAFailureFromBeforeTheNamespace(t *testing.T) {
+	failure := preview.EarlyFailure{
+		Branch:  "gone",
+		Message: `preview: Up: no previewable repository has a branch named "gone" (deleted after a merge, never pushed, or mistyped?)`,
+	}
+	get := func(orch *fakeOrchestration) *httptest.ResponseRecorder {
+		h := &Handlers{Kube: &fakeKube{}, Orch: orch}
+		req := httptest.NewRequest("GET", "/api/previews/gone", nil)
+		req.SetPathValue("tag", "gone")
+		rec := httptest.NewRecorder()
+		h.PreviewJSON(rec, req)
+		return rec
+	}
+
+	rec := get(&fakeOrchestration{early: map[string]preview.EarlyFailure{"gone": failure}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 with a failed record; body %s", rec.Code, rec.Body)
+	}
+	var got previewapi.Record
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tag != "gone" || got.Branch != "gone" || got.Phase != "failed" || got.Error != failure.Message {
+		t.Errorf("record = %+v", got)
+	}
+
+	// While something is in flight for the tag, an old failure says nothing
+	// about it: the caller must keep waiting.
+	rec = get(&fakeOrchestration{
+		early:    map[string]preview.EarlyFailure{"gone": failure},
+		busyTags: map[string]bool{"gone": true},
+	})
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("busy tag: status = %d, want 404", rec.Code)
+	}
+
+	// No failure recorded: still simply unknown.
+	if rec = get(&fakeOrchestration{}); rec.Code != http.StatusNotFound {
+		t.Errorf("no failure: status = %d, want 404", rec.Code)
 	}
 }

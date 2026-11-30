@@ -113,6 +113,62 @@ type Orchestrator struct {
 
 	mu   sync.Mutex
 	busy map[string]bool
+	// early holds, per tag, the error of the last Up that ended before the
+	// preview's namespace existed. See EarlyFailure.
+	early map[string]EarlyFailure
+}
+
+// EarlyFailure is an Up that failed before there was a namespace to record
+// the failure on.
+type EarlyFailure struct {
+	Branch string
+	// Message is safe to show: it is Up's own error text, which names
+	// branches, services and configuration, never a secret.
+	Message string
+	At      time.Time
+}
+
+// earlyFailureTTL is how long an early failure is reported for. Long enough
+// for the caller that started the Up to read it, short enough that a stale
+// one does not answer for a tag someone looks up tomorrow.
+const earlyFailureTTL = 30 * time.Minute
+
+// EarlyFailure reports why the last Up for tag ended, when it ended before
+// the namespace was created.
+//
+// Every later failure is written to the namespace's annotations (fail), which
+// is where the API and the CLI read it. A failure before that point had
+// nowhere to go: Up runs detached from the request that started it, so the
+// error was only logged, the tag never came to exist, and `bif preview up`
+// polled "not found yet" until its thirty-minute timeout. The commonest cause
+// is a branch that no previewable repository has: deleted on merge, never
+// pushed, or mistyped.
+//
+// It is kept in memory, which is enough: it only has to outlive the request
+// that is waiting on it, and the next Up or Down for the tag clears it.
+func (o *Orchestrator) EarlyFailure(tag string) (EarlyFailure, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f, ok := o.early[tag]
+	if !ok || time.Since(f.At) > earlyFailureTTL {
+		return EarlyFailure{}, false
+	}
+	return f, true
+}
+
+func (o *Orchestrator) setEarlyFailure(tag, branch string, err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.early == nil {
+		o.early = map[string]EarlyFailure{}
+	}
+	o.early[tag] = EarlyFailure{Branch: branch, Message: err.Error(), At: time.Now()}
+}
+
+func (o *Orchestrator) clearEarlyFailure(tag string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.early, tag)
 }
 
 // acquire claims tag for the caller, returning false if it's already
@@ -234,7 +290,7 @@ type UpOptions struct {
 //
 // opts carries the run's optional state (expiry, auto-update); see
 // UpOptions, whose zero value — no expiry, no auto-update — is the default.
-func (o *Orchestrator) Up(ctx context.Context, branch string, opts UpOptions) error {
+func (o *Orchestrator) Up(ctx context.Context, branch string, opts UpOptions) (err error) {
 	if strings.TrimSpace(branch) == "" {
 		return errors.New("preview: Up: branch is required")
 	}
@@ -247,12 +303,24 @@ func (o *Orchestrator) Up(ctx context.Context, branch string, opts UpOptions) er
 	}
 	defer o.release(tag)
 
+	// Until the namespace exists there is nowhere to write a failure, so one
+	// that happens before then is kept here for whoever is waiting on this
+	// tag. See EarlyFailure.
+	o.clearEarlyFailure(tag)
+	namespaced := false
+	defer func() {
+		if err != nil && !namespaced {
+			o.setEarlyFailure(tag, branch, err)
+		}
+	}()
+
 	members, sourceSHAs, err := o.resolveMembers(ctx, branch)
 	if err != nil {
 		return fmt.Errorf("preview: Up: %w", err)
 	}
 	if len(members) == 0 {
-		return fmt.Errorf("preview: Up: branch %q matches no preview-eligible service", branch)
+		return fmt.Errorf("preview: Up: no previewable repository has a branch named %q "+
+			"(deleted after a merge, never pushed, or mistyped?)", branch)
 	}
 	// Mandatory required-key pre-flight: any member whose registry entry
 	// declares Required env keys (today, only footstrike-dashboard's
@@ -346,6 +414,7 @@ func (o *Orchestrator) Up(ctx context.Context, branch string, opts UpOptions) er
 	); err != nil {
 		return fmt.Errorf("preview: Up: ensure namespace: %w", err)
 	}
+	namespaced = true
 
 	built, err := o.buildMembers(ctx, ns, branch, members, sourceSHAs, prior)
 	if err != nil {
@@ -1811,6 +1880,7 @@ func (o *Orchestrator) Down(ctx context.Context, tag string) error {
 		return ErrBusy
 	}
 	defer o.release(tag)
+	o.clearEarlyFailure(tag)
 
 	var errs []error
 	if err := o.Kube.DeleteNamespace(ctx, previewNamespace(tag)); err != nil {

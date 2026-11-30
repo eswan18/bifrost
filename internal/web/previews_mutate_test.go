@@ -78,6 +78,7 @@ func waitForLog(t *testing.T, buf *syncBuffer, substr string) {
 // handler's background goroutine instead of racing it.
 type fakeOrchestration struct {
 	busyTags map[string]bool
+	early    map[string]preview.EarlyFailure
 	upErr    error
 	downErr  error
 
@@ -100,6 +101,11 @@ func newFakeOrchestration() *fakeOrchestration {
 }
 
 func (f *fakeOrchestration) Busy(tag string) bool { return f.busyTags[tag] }
+
+func (f *fakeOrchestration) EarlyFailure(tag string) (preview.EarlyFailure, bool) {
+	failure, ok := f.early[tag]
+	return failure, ok
+}
 
 // BusyTags enumerates the same scripted busyTags map Busy answers from, so a
 // test can never set up a fake whose two answers disagree. Sorted, like the
