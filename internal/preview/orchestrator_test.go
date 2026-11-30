@@ -2562,7 +2562,7 @@ func TestUpBuildPollRespectsContextCancellation(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v, want it to wrap context.DeadlineExceeded", err)
 	}
-	// buildPollInterval defaults to 10s; if this took anywhere near that,
+	// buildPollInterval defaults to seconds; if this took anywhere near that,
 	// the poll loop isn't actually selecting on ctx.Done().
 	if elapsed > 2*time.Second {
 		t.Errorf("Up took %v to return after context cancellation, want well under the 10s poll interval", elapsed)

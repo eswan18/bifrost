@@ -450,7 +450,7 @@ ran `up` for is the symptom.
    fail a preview that could simply be built.
 
    Each build still runs its `{service}-preview-build` trigger and is polled to
-   a terminal status (`buildPollInterval`, 10s). What changed is that
+   a terminal status (`buildPollInterval`, 3s). What changed is that
    `RunTrigger` returns as soon as Cloud Build accepts the build, so **all** the
    triggers are started before **any** of them is waited on: an n-member preview
    costs one build's wall time rather than n. Builds are bounded by member count
