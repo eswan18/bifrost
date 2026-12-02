@@ -160,7 +160,8 @@ func main() {
 	}
 
 	sm := auth.NewSessionManager(cfg.SessionSecret, 12*time.Hour)
-	authH := &auth.Handlers{OIDC: oidcClient, Session: sm, RenderError: renderError}
+	allowed := auth.Allowed{Sub: cfg.AllowedSub, Email: cfg.AllowedEmail}
+	authH := &auth.Handlers{OIDC: oidcClient, Session: sm, Allowed: allowed, RenderError: renderError}
 	webH := &web.Handlers{Cfg: cfg, Registry: fleet, Kube: kc, Builds: builds, Triggers: triggers, Renderer: rend}
 
 	// What a promotion would ship, and which of it nobody has read
@@ -194,8 +195,8 @@ func main() {
 		webH.Orch = orch
 	}
 
-	requireAuth := auth.RequireAuth(sm, cfg.AllowedEmail, "/auth/login")
-	requirePreviewAuth := auth.RequireSessionOrBearer(sm, cfg.AllowedEmail, "/auth/login", cfg.PreviewAPIToken)
+	requireAuth := auth.RequireAuth(sm, allowed, "/auth/login")
+	requirePreviewAuth := auth.RequireSessionOrBearer(sm, allowed, "/auth/login", cfg.PreviewAPIToken)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {

@@ -10,17 +10,22 @@ type ctxKey string
 const sessionCtxKey ctxKey = "session"
 
 // RequireAuth returns middleware that ensures the request carries a valid
-// session and the session's email matches allowedEmail. Anonymous → redirect
-// to loginPath. Wrong email → 403.
-func RequireAuth(sm *SessionManager, allowedEmail, loginPath string) func(http.Handler) http.Handler {
+// session belonging to the allowed account (see Allowed). Anonymous → redirect
+// to loginPath. Wrong account → 403.
+//
+// A session with no subject was minted before bifrost pinned the account by
+// subject, when the email alone decided. Those are not honored: they are sent
+// to sign in again, exactly like an anonymous request, and the new session
+// carries the subject.
+func RequireAuth(sm *SessionManager, allowed Allowed, loginPath string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			sess, err := sm.Get(r)
-			if err != nil {
+			if err != nil || sess.Sub == "" {
 				http.Redirect(w, r, loginPath, http.StatusSeeOther)
 				return
 			}
-			if sess.Email != allowedEmail {
+			if !allowed.permits(sess) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}

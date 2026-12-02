@@ -99,7 +99,8 @@ uses. Full runbook — including how to onboard a new previewable app — is in
 A single Go binary in-cluster. Reads pod images across `<app>-{staging,prod}`
 namespaces via `client-go`. Patches `argoproj.io/v1alpha1 Application` objects
 in the `argocd` namespace via the dynamic client. Authenticates with OIDC
-(code flow + PKCE); one allowed email gates access.
+(code flow + PKCE) and admits one identity account, pinned by its OIDC
+subject; see "Who can sign in" below.
 
 Bifrost assumes conventions rather than configuring around them: each service
 deploys to `<app>-staging` and `<app>-prod` namespaces, its ArgoCD
@@ -131,6 +132,7 @@ Requires these env vars to run (see `internal/config/config.go`):
 
     BASE_URL=http://localhost:8080
     ENV=local
+    ALLOWED_SUB=<your identity user id>   # see "Who can sign in"
     ALLOWED_EMAIL=you@example.com
     OIDC_ISSUER_EXTERNAL=...
     OIDC_ISSUER_INTERNAL=...
@@ -157,6 +159,39 @@ token/userinfo/JWKS endpoints are rewritten to it, while browser redirects use
 the external one. If that's not your problem, set both to the same URL.
 
 For local dev, `kube.New` falls back to `~/.kube/config`.
+
+### Who can sign in
+
+Exactly one identity account, and it is named by **`ALLOWED_SUB`**: the OIDC
+`sub` claim, which identity sets to the account's user id (`auth_users.id`, a
+UUID that is never changed or reassigned). A sign-in is admitted only when the
+ID token's `sub` equals `ALLOWED_SUB`, its `email` equals `ALLOWED_EMAIL`, and
+`email_verified` is `true` (a token without the claim counts as unverified).
+The check runs in the OIDC callback, so no session is minted for anyone else,
+and the subject and email are compared again on every request.
+
+The email alone used to decide, and that was not enough: identity has open
+registration and lets unverified accounts sign in, and an account's email can
+be changed. The day the operator's account stopped holding `ALLOWED_EMAIL`,
+anyone could have registered that address and been let in.
+
+`ALLOWED_SUB` is required. Without it, or with anything that is not a
+lowercase UUID (a stray quote or newline from Secret Manager, say), bifrost
+refuses to start. To find yours, against identity's database:
+
+    SELECT id FROM auth_users WHERE username = '<you>';
+
+Staging's identity database is a copy of prod's, so the value is the same in
+both. In the cluster it comes from Secret Manager, `bifrost_{env}_allowed_sub`,
+through each overlay's `secret-provider-class.yaml`; it is not secret, but it
+is kept out of this public repo. `ALLOWED_EMAIL` is in `k8s/base/configmap.yaml`.
+
+Session cookies carry the subject. One minted before subject pinning has none,
+and is sent back to sign in rather than honored.
+
+The `bif` CLI never signs in: `status` and `promote` talk to the cluster, and
+`bif preview` presents the static `PREVIEW_API_TOKEN` bearer, which is
+unrelated to any identity account.
 
 ## The `bif` CLI
 

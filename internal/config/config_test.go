@@ -11,6 +11,7 @@ func TestLoadFromEnv(t *testing.T) {
 		"HTTP_ADDRESS":         ":9090",
 		"BASE_URL":             "https://bifrost.example.com",
 		"ENV":                  "staging",
+		"ALLOWED_SUB":          "123e4567-e89b-12d3-a456-426614174000",
 		"ALLOWED_EMAIL":        "me@example.com",
 		"OIDC_ISSUER_EXTERNAL": "https://identity.example.com",
 		"OIDC_ISSUER_INTERNAL": "http://identity.identity-staging.svc.cluster.local",
@@ -148,6 +149,7 @@ func minimalValidEnv() map[string]string {
 	return map[string]string{
 		"BASE_URL":             "https://b",
 		"ENV":                  "staging",
+		"ALLOWED_SUB":          "123e4567-e89b-12d3-a456-426614174000",
 		"ALLOWED_EMAIL":        "me@x",
 		"OIDC_ISSUER_EXTERNAL": "https://i",
 		"OIDC_ISSUER_INTERNAL": "http://i",
@@ -185,5 +187,50 @@ func TestLoadReadsOwnerTokenEnv(t *testing.T) {
 	}
 	if cfg.GitHubOwnerTokens["footstrike"] != "fs" {
 		t.Errorf("GitHubOwnerTokens = %v", cfg.GitHubOwnerTokens)
+	}
+}
+
+// Fail closed: bifrost refuses to start without an allowed subject, rather
+// than falling back to authorizing on the email alone.
+func TestLoadRequiresAllowedSub(t *testing.T) {
+	env := minimalValidEnv()
+	delete(env, "ALLOWED_SUB")
+	_, err := loadFromMap(env)
+	if err == nil || !strings.Contains(err.Error(), "ALLOWED_SUB") {
+		t.Fatalf("err = %v, want one naming ALLOWED_SUB", err)
+	}
+}
+
+// The ways a Secret Manager value goes wrong (quotes, a trailing newline, the
+// placeholder left in) must stop startup, not start a server nobody can sign
+// in to. The error must not echo the value.
+func TestLoadRejectsMalformedAllowedSub(t *testing.T) {
+	for _, v := range []string{
+		`"123e4567-e89b-12d3-a456-426614174000"`,
+		"123e4567-e89b-12d3-a456-426614174000\n",
+		"123E4567-E89B-12D3-A456-426614174000",
+		"<your identity user id>",
+		"me@example.com",
+	} {
+		env := minimalValidEnv()
+		env["ALLOWED_SUB"] = v
+		_, err := loadFromMap(env)
+		if err == nil {
+			t.Errorf("ALLOWED_SUB=%q: want an error", v)
+			continue
+		}
+		if strings.Contains(err.Error(), v) {
+			t.Errorf("ALLOWED_SUB=%q: error echoes the value: %v", v, err)
+		}
+	}
+}
+
+func TestLoadKeepsAllowedSub(t *testing.T) {
+	cfg, err := loadFromMap(minimalValidEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowedSub != "123e4567-e89b-12d3-a456-426614174000" {
+		t.Errorf("AllowedSub = %q", cfg.AllowedSub)
 	}
 }

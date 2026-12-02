@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -19,6 +20,9 @@ const (
 type Handlers struct {
 	OIDC    *OIDC
 	Session *SessionManager
+	// Allowed is the one account the callback will mint a session for. The
+	// zero value admits nobody.
+	Allowed Allowed
 	// RenderError renders a user-facing error page. Injected from main so the
 	// auth package stays decoupled from the web/template layer. If nil, errors
 	// fall back to plain http.Error.
@@ -102,27 +106,46 @@ func (h *Handlers) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	var claims struct {
 		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
+		EmailVerified *bool  `json:"email_verified"`
 	}
 	if err := idTok.Claims(&claims); err != nil {
 		h.fail(w, http.StatusBadRequest, "Sign-in failed: could not parse token claims.")
 		return
 	}
-	if claims.Email == "" {
-		h.fail(w, http.StatusForbidden, "Sign-in failed: no email in token.")
+	// Authorize here, before a session exists, rather than minting one for
+	// any account identity vouches for and leaving RequireAuth to refuse it.
+	if err := h.Allowed.authorizeLogin(idTok.Subject, claims.Email, claims.EmailVerified); err != nil {
+		slog.Warn("sign-in refused", "reason", err.Error(), "sub", idTok.Subject,
+			"email_verified_present", claims.EmailVerified != nil)
+		h.fail(w, http.StatusForbidden, refusalMessage(err))
 		return
 	}
 
 	clearShortCookie(w, stateCookie)
 	clearShortCookie(w, nonceCookie)
 	clearShortCookie(w, verifierCookie)
-	h.Session.Set(w, claims.Email)
+	h.Session.Set(w, idTok.Subject, claims.Email)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (h *Handlers) Logout(w http.ResponseWriter, r *http.Request) {
 	h.Session.Clear(w)
 	http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+}
+
+// refusalMessage is what a refused sign-in is told. An unverified email gets
+// its own message because the operator can fix it in identity; every other
+// mismatch reads the same, so the page says nothing about which account is
+// the allowed one.
+func refusalMessage(err error) string {
+	switch {
+	case errors.Is(err, errEmailUnverified):
+		return "Sign-in failed: your email address is not verified. Verify it in identity, then sign in again."
+	case errors.Is(err, errNotConfigured):
+		return "Sign-in failed: bifrost has no allowed account configured."
+	default:
+		return "Sign-in failed: this account is not allowed to use bifrost."
+	}
 }
 
 // fail renders a user-facing error page via the injected renderer, or falls
