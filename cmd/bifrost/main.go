@@ -134,44 +134,15 @@ func main() {
 	if cfg.GCPProject != "" {
 		builds, err = gcb.New(context.Background(), cfg.GCPProject, cfg.CloudBuildLocations)
 		if err != nil {
-			log.Printf("cloud build client unavailable, build badges disabled: %v", err)
+			log.Printf("cloud build client unavailable, build badges, pipeline links and preview builds disabled: %v", err)
 			builds = nil
 		}
-		// Triggers are infra; resolve them once, by the "{service}-build" and
-		// "{service}-preview-build" names, in every configured location. Once
-		// means a trigger created, deleted or moved to another location while
-		// bifrost runs is not seen until bifrost restarts — which is why
-		// moving a service's triggers ends with a restart (see
-		// docs/adding-a-service.md, "Moving a service to a 2nd-gen trigger").
-		found, err := gcb.ListTriggers(context.Background(), cfg.GCPProject, cfg.CloudBuildLocations)
-		switch {
-		case err != nil && len(found) == 0:
-			log.Printf("cloud build triggers unavailable, pipeline links and preview builds disabled: %v", err)
-		case err != nil:
-			// The locations that answered are still used; a service whose
-			// trigger is in one that did not reads as having none, until a
-			// restart lists it again.
-			log.Printf("cloud build triggers partly unavailable, triggers there are missing until bifrost restarts: %v", err)
-		}
-		if len(found) > 0 {
-			warn := func(msg string) { log.Print(msg) }
-			names := fleet.Names()
-			mainline := make([]string, len(names))
-			for i, svc := range names {
-				mainline[i] = svc + "-build"
-			}
-			picked := found.Pick(mainline, warn)
-			triggers = make(map[string]gcb.Trigger, len(picked))
-			for _, svc := range names {
-				if t, ok := picked[svc+"-build"]; ok {
-					triggers[svc] = t
-				}
-			}
-			previewNames := make([]string, 0, len(reg))
-			for _, svc := range reg.Names() {
-				previewNames = append(previewNames, svc+"-preview-build")
-			}
-			previewTriggers = found.Pick(previewNames, warn)
+		// Triggers are infra; resolve them once, by name, in every configured
+		// location: see resolveTriggers, which also says what a location that
+		// fails or hangs here costs, and why a restart picks up a change.
+		if builds != nil {
+			triggers, previewTriggers = resolveTriggers(context.Background(), builds,
+				cfg.CloudBuildLocations, fleet.Names(), reg.Names(), log.Printf)
 		}
 	}
 

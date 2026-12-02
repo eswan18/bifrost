@@ -920,6 +920,7 @@ func TestBuildFor(t *testing.T) {
 		"lost":     {Status: "SUCCESS", SHA: "lost"},
 	}
 	regionalDown := gcb.LocationErrors{{Location: "us-central1", Err: errors.New("boom")}}
+	globalDown := gcb.LocationErrors{{Location: gcb.Global, Err: errors.New("boom")}}
 	cases := []struct {
 		name string
 		svc  string
@@ -930,8 +931,12 @@ func TestBuildFor(t *testing.T) {
 		{"no failure, no trigger known", "lost", nil, "lost"},
 		{"another location failed", "foo", regionalDown, "foo"},
 		{"its location failed", "gray", regionalDown, ""},
-		// Without its trigger there is no telling which location it builds in.
-		{"its trigger is unknown", "lost", regionalDown, ""},
+		// A service with no resolved trigger is taken to build in global,
+		// as every service did before there were locations, so a region
+		// failing does not cost it its build...
+		{"no trigger, a region failed", "lost", regionalDown, "lost"},
+		// ...and global failing does.
+		{"no trigger, global failed", "lost", globalDown, ""},
 		// An error that names no location could have hidden any of them.
 		{"an error naming no location", "foo", errors.New("no credentials"), ""},
 	}
@@ -1282,6 +1287,8 @@ func (f *fakeBuilds) GetBuild(_ context.Context, _ gcb.BuildRef) (gcb.BuildStatu
 func (f *fakeBuilds) FindSuccessfulBuild(_ context.Context, _ gcb.Trigger, _ string) (string, bool, error) {
 	return "", false, nil
 }
+
+func (f *fakeBuilds) Triggers(context.Context) (gcb.Triggers, error) { return nil, nil }
 
 func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()

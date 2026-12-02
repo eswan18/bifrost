@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	cloudbuild "google.golang.org/api/cloudbuild/v1"
 	"google.golang.org/api/option"
@@ -244,10 +246,17 @@ type fakeCloudBuild struct {
 	triggers map[string][]*cloudbuild.BuildTrigger
 	// failing locations answer every request with 403.
 	failing map[string]bool
-	// nextPageToken, if set, is returned on every list: a caller that
+	// hanging locations never answer: the handler waits until the client
+	// gives up on the request.
+	hanging map[string]bool
+	// nextPageToken, if set, is returned on every BUILD list: a caller that
 	// paginates would come back for more, which is exactly what must not
 	// happen.
 	nextPageToken string
+	// triggerPageSize, if set, serves each location's triggers that many to
+	// a page, with a nextPageToken until the last; a caller that stops after
+	// one page misses the rest.
+	triggerPageSize int
 	// runBuildID is the id of the build a trigger run starts.
 	runBuildID string
 
@@ -279,6 +288,10 @@ func (f *fakeCloudBuild) serve(t *testing.T, w http.ResponseWriter, r *http.Requ
 	if after, ok := strings.CutPrefix(rest, "locations/"); ok {
 		loc, rest, _ = strings.Cut(after, "/")
 	}
+	if f.hanging[loc] {
+		<-r.Context().Done()
+		return
+	}
 	if f.failing[loc] {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
@@ -300,7 +313,7 @@ func (f *fakeCloudBuild) serve(t *testing.T, w http.ResponseWriter, r *http.Requ
 		}
 		http.NotFound(w, r)
 	case r.Method == http.MethodGet && rest == "triggers":
-		_ = enc.Encode(cloudbuild.ListBuildTriggersResponse{Triggers: f.triggers[loc], NextPageToken: f.nextPageToken})
+		_ = enc.Encode(f.triggerPage(loc, r.URL.Query().Get("pageToken")))
 	case r.Method == http.MethodPost && strings.HasPrefix(rest, "triggers/") && strings.HasSuffix(rest, ":run"):
 		meta, _ := json.Marshal(map[string]any{"build": map[string]string{"id": f.runBuildID}})
 		_ = enc.Encode(cloudbuild.Operation{Name: "operations/run-1", Metadata: meta})
@@ -308,6 +321,25 @@ func (f *fakeCloudBuild) serve(t *testing.T, w http.ResponseWriter, r *http.Requ
 		t.Errorf("fake Cloud Build: no such endpoint %s %s", r.Method, r.URL.Path)
 		http.NotFound(w, r)
 	}
+}
+
+// triggerPage is one page of loc's triggers: all of them unless
+// triggerPageSize is set, and then the page token names the first index.
+func (f *fakeCloudBuild) triggerPage(loc, token string) cloudbuild.ListBuildTriggersResponse {
+	all := f.triggers[loc]
+	if f.triggerPageSize == 0 {
+		return cloudbuild.ListBuildTriggersResponse{Triggers: all}
+	}
+	start := 0
+	if token != "" {
+		start, _ = strconv.Atoi(strings.TrimPrefix(token, "from-"))
+	}
+	end := min(start+f.triggerPageSize, len(all))
+	resp := cloudbuild.ListBuildTriggersResponse{Triggers: all[start:end]}
+	if end < len(all) {
+		resp.NextPageToken = fmt.Sprintf("from-%d", end)
+	}
+	return resp
 }
 
 // service starts the fake and returns a Cloud Build service pointed at it.
@@ -329,7 +361,19 @@ func (f *fakeCloudBuild) client(t *testing.T, locations ...string) *client {
 	if len(locations) == 0 {
 		locations = []string{Global}
 	}
-	return &client{svc: f.service(t), project: testProject, locations: locations}
+	return &client{svc: f.service(t), project: testProject, locations: locations, timeout: LocationTimeout}
+}
+
+// requestLines is every request as one "METHOD URI BODY" string, sorted:
+// reads of several locations run concurrently, so their order is not part of
+// what is asserted.
+func requestLines(reqs []apiRequest) []string {
+	out := make([]string, len(reqs))
+	for i, r := range reqs {
+		out[i] = strings.TrimSpace(r.Method + " " + r.URI + " " + r.Body)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // at stamps a build with a create time, which is what merging locations
@@ -451,14 +495,10 @@ func TestFindSuccessfulBuildSkipsTheCallWhenItCannotAnswer(t *testing.T) {
 
 // ---- global only: exactly today's requests -------------------------------------
 
-// TestGlobalOnlyMakesTodaysRequests pins the promise to the existing fleet:
-// configured with global alone, and with every trigger global, bifrost sends
-// Cloud Build exactly the requests it sent before it knew about locations —
-// the legacy paths, the same parameters, the same bodies, and nothing else.
-// The URIs are spelled out literally for that reason.
-func TestGlobalOnlyMakesTodaysRequests(t *testing.T) {
-	const commit = "c58881f6458cc5fd4ada8fd82bf1c8eaa8a7d9e2"
-	f := &fakeCloudBuild{
+// todaysFleet is Cloud Build as the existing fleet has it: every trigger and
+// build global, nothing anywhere else.
+func todaysFleet() *fakeCloudBuild {
+	return &fakeCloudBuild{
 		builds: map[string][]*cloudbuild.Build{Global: {
 			{Id: "b1", Status: "SUCCESS", Substitutions: map[string]string{"REPO_NAME": "bifrost", "SHORT_SHA": "abc1234", "TRIGGER_NAME": "bifrost-build"}},
 		}},
@@ -467,13 +507,18 @@ func TestGlobalOnlyMakesTodaysRequests(t *testing.T) {
 		}},
 		runBuildID: "b2",
 	}
-	c := f.client(t, Global)
-	ctx := context.Background()
+}
 
+// makeEveryCall makes each call bifrost makes, once, for a global trigger:
+// the fleet's latest builds, a lookup of an earlier build, a run, a poll of
+// the build it started, and the start-up trigger list.
+func makeEveryCall(t *testing.T, c *client) {
+	t.Helper()
+	ctx := context.Background()
 	if _, err := c.LatestBuilds(ctx); err != nil {
 		t.Fatalf("LatestBuilds: %v", err)
 	}
-	if _, _, err := c.FindSuccessfulBuild(ctx, Trigger{ID: "trig-api", Location: Global}, commit); err != nil {
+	if _, _, err := c.FindSuccessfulBuild(ctx, Trigger{ID: "trig-api", Location: Global}, "c58881f6458cc5fd4ada8fd82bf1c8eaa8a7d9e2"); err != nil {
 		t.Fatalf("FindSuccessfulBuild: %v", err)
 	}
 	ref, err := c.RunTrigger(ctx, Trigger{ID: "trig-api", Location: Global}, "my-branch")
@@ -486,18 +531,55 @@ func TestGlobalOnlyMakesTodaysRequests(t *testing.T) {
 	if _, err := c.GetBuild(ctx, BuildRef{ID: "b1", Location: Global}); err != nil {
 		t.Fatalf("GetBuild: %v", err)
 	}
-	if _, err := listTriggers(ctx, c.svc, testProject, []string{Global}); err != nil {
-		t.Fatalf("listTriggers: %v", err)
+	if _, err := c.Triggers(ctx); err != nil {
+		t.Fatalf("Triggers: %v", err)
 	}
+}
 
-	want := []apiRequest{
-		{"GET", "/v1/projects/ethans-services/builds?alt=json&pageSize=50&prettyPrint=false", ""},
-		{"GET", "/v1/projects/ethans-services/builds?alt=json&filter=trigger_id%3D%22trig-api%22+AND+status%3D%22SUCCESS%22&pageSize=100&prettyPrint=false", ""},
-		{"POST", "/v1/projects/ethans-services/triggers/trig-api:run?alt=json&prettyPrint=false", `{"branchName":"my-branch"}`},
-		{"GET", "/v1/projects/ethans-services/builds/b1?alt=json&prettyPrint=false", ""},
-		{"GET", "/v1/projects/ethans-services/triggers?alt=json&prettyPrint=false", ""},
+// originMainRequests is what origin/main's gcb (before locations) sent for
+// makeEveryCall's calls, recorded by running that code against this fake. It
+// is spelled out literally: a list derived from the new code would agree with
+// whatever the new code did.
+var originMainRequests = []string{
+	"GET /v1/projects/ethans-services/builds?alt=json&pageSize=50&prettyPrint=false",
+	"GET /v1/projects/ethans-services/builds?alt=json&filter=trigger_id%3D%22trig-api%22+AND+status%3D%22SUCCESS%22&pageSize=100&prettyPrint=false",
+	`POST /v1/projects/ethans-services/triggers/trig-api:run?alt=json&prettyPrint=false {"branchName":"my-branch"}`,
+	"GET /v1/projects/ethans-services/builds/b1?alt=json&prettyPrint=false",
+	"GET /v1/projects/ethans-services/triggers?alt=json&prettyPrint=false",
+}
+
+// TestGlobalOnlyMakesTodaysRequests pins the promise to the existing fleet:
+// configured with global alone, and with every trigger global, bifrost sends
+// Cloud Build exactly the requests it sent before it knew about locations —
+// the legacy paths, the same parameters, the same bodies, and nothing else.
+func TestGlobalOnlyMakesTodaysRequests(t *testing.T) {
+	f := todaysFleet()
+	makeEveryCall(t, f.client(t, Global))
+
+	var got []string
+	for _, r := range f.recorded() {
+		got = append(got, strings.TrimSpace(r.Method+" "+r.URI+" "+r.Body))
 	}
-	if got := f.recorded(); !slices.Equal(got, want) {
+	if !slices.Equal(got, originMainRequests) {
+		t.Errorf("requests:\n got %q\nwant %q", got, originMainRequests)
+	}
+}
+
+// TestDefaultLocationsAddOnlyTheRegionalLists: under the DEFAULT locations,
+// today's all-global fleet gets exactly origin/main's requests plus the two
+// documented regional reads — us-central1's latest builds and, at start-up,
+// its triggers — which find nothing and change no answer. Everything that
+// acts on a trigger or a build (run, poll, lookup) is untouched.
+func TestDefaultLocationsAddOnlyTheRegionalLists(t *testing.T) {
+	f := todaysFleet()
+	makeEveryCall(t, f.client(t, DefaultLocations()...))
+
+	want := append(slices.Clone(originMainRequests),
+		"GET /v1/projects/ethans-services/locations/us-central1/builds?alt=json&pageSize=50&prettyPrint=false",
+		"GET /v1/projects/ethans-services/locations/us-central1/triggers?alt=json&prettyPrint=false",
+	)
+	slices.Sort(want)
+	if got := requestLines(f.recorded()); !slices.Equal(got, want) {
 		t.Errorf("requests:\n got %q\nwant %q", got, want)
 	}
 }
@@ -733,9 +815,9 @@ func TestListTriggersAcrossLocations(t *testing.T) {
 			{Id: "r-haruspex", Name: "haruspex-build"},
 		},
 	}}
-	got, err := listTriggers(context.Background(), f.service(t), testProject, []string{Global, "us-central1"})
+	got, err := f.client(t, Global, "us-central1").Triggers(context.Background())
 	if err != nil {
-		t.Fatalf("listTriggers: %v", err)
+		t.Fatalf("Triggers: %v", err)
 	}
 	want := Triggers{
 		"bifrost-build":          {{ID: "g-bifrost", Location: Global}},
@@ -752,15 +834,112 @@ func TestListTriggersAcrossLocations(t *testing.T) {
 			t.Errorf("%s = %v, want %v", name, got[name], w)
 		}
 	}
-	var uris []string
-	for _, r := range f.recorded() {
-		uris = append(uris, r.URI)
+	if want := []string{
+		"GET /v1/projects/ethans-services/locations/us-central1/triggers?alt=json&prettyPrint=false",
+		"GET /v1/projects/ethans-services/triggers?alt=json&prettyPrint=false",
+	}; !slices.Equal(requestLines(f.recorded()), want) {
+		t.Errorf("requests = %q, want %q", requestLines(f.recorded()), want)
 	}
-	if wantURIs := []string{
-		"/v1/projects/ethans-services/triggers?alt=json&prettyPrint=false",
-		"/v1/projects/ethans-services/locations/us-central1/triggers?alt=json&prettyPrint=false",
-	}; !slices.Equal(uris, wantURIs) {
-		t.Errorf("requests = %q, want %q", uris, wantURIs)
+}
+
+// TestTriggersPagesThrough: a location with more triggers than one page holds
+// is read to the end, in every location. The first page's request is exactly
+// the one bifrost always sent; only the later pages carry a pageToken.
+func TestTriggersPagesThrough(t *testing.T) {
+	f := &fakeCloudBuild{
+		triggerPageSize: 2,
+		triggers: map[string][]*cloudbuild.BuildTrigger{
+			Global: {
+				{Id: "g1", Name: "a-build"}, {Id: "g2", Name: "b-build"}, {Id: "g3", Name: "c-build"},
+				{Id: "g4", Name: "d-build"}, {Id: "g5", Name: "e-build"},
+			},
+			"us-central1": {{Id: "r1", Name: "f-build"}, {Id: "r2", Name: "g-build"}, {Id: "r3", Name: "h-build"}},
+		},
+	}
+	got, err := f.client(t, Global, "us-central1").Triggers(context.Background())
+	if err != nil {
+		t.Fatalf("Triggers: %v", err)
+	}
+	if len(got) != 8 {
+		t.Errorf("found %d trigger names, want all 8 across every page: %v", len(got), got)
+	}
+	if !slices.Equal(got["e-build"], []Trigger{{ID: "g5", Location: Global}}) || !slices.Equal(got["h-build"], []Trigger{{ID: "r3", Location: "us-central1"}}) {
+		t.Errorf("the last page's triggers are missing or misplaced: %v", got)
+	}
+	want := []string{
+		"GET /v1/projects/ethans-services/locations/us-central1/triggers?alt=json&pageToken=from-2&prettyPrint=false",
+		"GET /v1/projects/ethans-services/locations/us-central1/triggers?alt=json&prettyPrint=false",
+		"GET /v1/projects/ethans-services/triggers?alt=json&pageToken=from-2&prettyPrint=false",
+		"GET /v1/projects/ethans-services/triggers?alt=json&pageToken=from-4&prettyPrint=false",
+		"GET /v1/projects/ethans-services/triggers?alt=json&prettyPrint=false",
+	}
+	if got := requestLines(f.recorded()); !slices.Equal(got, want) {
+		t.Errorf("requests:\n got %q\nwant %q", got, want)
+	}
+}
+
+// ---- a location that never answers ---------------------------------------------
+
+// TestLatestBuildsHungLocationTimesOut: a location that never answers costs
+// its own answer and LocationTimeout, and nothing else. Without a bound of its
+// own, one hung region would hold every page built from the fleet view until
+// the request itself gave up.
+func TestLatestBuildsHungLocationTimesOut(t *testing.T) {
+	f := &fakeCloudBuild{
+		builds:  map[string][]*cloudbuild.Build{Global: {build("bifrost", "bif0001", "SUCCESS")}},
+		hanging: map[string]bool{"us-central1": true},
+	}
+	c := f.client(t, Global, "us-central1")
+	c.timeout = 50 * time.Millisecond
+
+	start := time.Now()
+	got, err := c.LatestBuilds(context.Background())
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("LatestBuilds took %s with a hung location, want about its timeout", took)
+	}
+	if !LocationFailed(err, "us-central1") || LocationFailed(err, Global) {
+		t.Errorf("err = %v, want a LocationErrors naming us-central1 alone", err)
+	}
+	if got["bifrost"].SHA != "bif0001" {
+		t.Errorf("bifrost = %+v, want global's answer kept", got["bifrost"])
+	}
+}
+
+func TestTriggersHungLocationTimesOut(t *testing.T) {
+	f := &fakeCloudBuild{
+		triggers: map[string][]*cloudbuild.BuildTrigger{Global: {{Id: "g-bifrost", Name: "bifrost-build"}}},
+		hanging:  map[string]bool{"us-central1": true},
+	}
+	c := f.client(t, Global, "us-central1")
+	c.timeout = 50 * time.Millisecond
+
+	start := time.Now()
+	got, err := c.Triggers(context.Background())
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("Triggers took %s with a hung location, want about its timeout", took)
+	}
+	if !LocationFailed(err, "us-central1") || LocationFailed(err, Global) {
+		t.Errorf("err = %v, want a LocationErrors naming us-central1 alone", err)
+	}
+	if _, ok := got["bifrost-build"]; !ok {
+		t.Errorf("bifrost-build missing from %v: global answered", got)
+	}
+}
+
+// New bounds each location by LocationTimeout, five seconds.
+func TestNewBoundsEachLocation(t *testing.T) {
+	if LocationTimeout != 5*time.Second {
+		t.Errorf("LocationTimeout = %s, want 5s", LocationTimeout)
+	}
+	c, err := New(context.Background(), testProject, nil, option.WithEndpoint("http://127.0.0.1:0"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := c.(*client).timeout; got != LocationTimeout {
+		t.Errorf("client timeout = %s, want LocationTimeout", got)
+	}
+	if got := c.(*client).locations; !slices.Equal(got, DefaultLocations()) {
+		t.Errorf("client locations = %q, want the default", got)
 	}
 }
 
@@ -774,7 +953,7 @@ func TestListTriggersOneLocationFailing(t *testing.T) {
 		},
 		failing: map[string]bool{"us-central1": true},
 	}
-	got, err := listTriggers(context.Background(), f.service(t), testProject, []string{Global, "us-central1"})
+	got, err := f.client(t, Global, "us-central1").Triggers(context.Background())
 	if !LocationFailed(err, "us-central1") || LocationFailed(err, Global) {
 		t.Errorf("err = %v, want one naming us-central1 alone", err)
 	}
@@ -859,6 +1038,16 @@ func TestParseLocations(t *testing.T) {
 		{in: "global;us-central1", wantErr: true},
 		{in: "projects/p/locations/us-central1", wantErr: true},
 		{in: ",", wantErr: true},
+		{in: "northamerica-northeast1,asia-southeast2", want: []string{"northamerica-northeast1", "asia-southeast2"}},
+		// Typos that would otherwise pass for a location: a misspelt global,
+		// and region names missing their number or their dash.
+		{in: "globl", wantErr: true},
+		{in: "Global", wantErr: true},
+		{in: "global,us-central", wantErr: true},
+		{in: "us-centrall", wantErr: true},
+		{in: "uscentral1", wantErr: true},
+		{in: "us-central-1", wantErr: true},
+		{in: "-us-central1", wantErr: true},
 	}
 	for _, tc := range cases {
 		got, err := ParseLocations(tc.in)
@@ -868,6 +1057,20 @@ func TestParseLocations(t *testing.T) {
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("ParseLocations(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// Leaving global out is allowed — the day the whole fleet has moved — but
+// never silent: every 1st-gen trigger and its builds would vanish from view.
+func TestNoGlobalWarning(t *testing.T) {
+	if w := NoGlobalWarning([]string{"global", "us-central1"}); w != "" {
+		t.Errorf("NoGlobalWarning(with global) = %q, want none", w)
+	}
+	w := NoGlobalWarning([]string{"us-central1"})
+	for _, part := range []string{"CLOUD_BUILD_LOCATIONS", "us-central1", "global", "1st-gen"} {
+		if !strings.Contains(w, part) {
+			t.Errorf("NoGlobalWarning = %q, want it to mention %q", w, part)
 		}
 	}
 }

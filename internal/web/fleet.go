@@ -340,17 +340,24 @@ func groupByNamespace(pods []kube.PodInfo, rsets []kube.ReplicaSetInfo, cronjobs
 // location fails the others' builds still arrive, alongside an error naming
 // the one that did not. That partial answer is used the way a failed List is
 // everywhere else on this page: only the services it affects degrade. A
-// service whose trigger is known to live in a location that answered keeps
-// its build. Any other — its location failed, or its trigger is unknown — gets
-// no build at all, the same cell a Cloud Build outage has always produced,
-// because the newest build that was found need not be its newest build: a
-// service mid-move from a global trigger to a regional one still has its old
-// global builds, and showing one of those as current would be wrong where
-// showing nothing is merely incomplete.
+// service keeps its build when the location of its trigger answered. One
+// whose location failed gets no build at all, the same cell a Cloud Build
+// outage has always produced, because the newest build that was found need
+// not be its newest build: a service mid-move from a global trigger to a
+// regional one still has its old global builds, and showing one of those as
+// current would be wrong where showing nothing is merely incomplete.
+//
+// A service with no resolved trigger is taken to build in global, as every
+// service did before there were locations, so a region failing does not cost
+// it its build. (Its trigger may be missing because its location could not
+// be listed at start-up; then its cell is "none" either way.)
 func (h *Handlers) buildFor(svc string, builds map[string]gcb.BuildStatus, err error) gcb.BuildStatus {
 	if err != nil {
-		t, ok := h.Triggers[svc]
-		if !ok || gcb.LocationFailed(err, t.Location) {
+		location := gcb.Global
+		if t, ok := h.Triggers[svc]; ok {
+			location = t.Location
+		}
+		if gcb.LocationFailed(err, location) {
 			return gcb.BuildStatus{}
 		}
 	}

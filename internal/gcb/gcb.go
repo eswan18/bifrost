@@ -35,6 +35,7 @@ import (
 	"time"
 
 	cloudbuild "google.golang.org/api/cloudbuild/v1"
+	"google.golang.org/api/option"
 )
 
 // Global is the location of every 1st-gen trigger and of the builds those
@@ -57,17 +58,26 @@ var defaultLocations = []string{Global, "us-central1"}
 // fresh slice each call, so no caller can change another's default.
 func DefaultLocations() []string { return slices.Clone(defaultLocations) }
 
-// locationName is what a Cloud Build location id looks like: "global", or a
-// region such as "us-central1" or "europe-west2".
-var locationName = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]$`)
+// locationName is the shape of a Cloud Build location: "global", or a region,
+// which Google names area-direction-number ("us-central1", "europe-west2",
+// "northamerica-northeast1").
+var locationName = regexp.MustCompile(`^(global|[a-z]+-[a-z]+[0-9]+)$`)
 
 // ParseLocations reads LocationsEnv: a comma-separated list such as
 // "global,us-central1". Empty or unset means DefaultLocations. Spaces around a
 // name and empty entries are ignored, and a repeated name counts once; the
 // order is kept, because it is the order of preference between two regions
-// (see Triggers.Pick). Anything that is not a lowercase location id is an
-// error, so a typo stops bifrost at start-up rather than surfacing later as a
-// trigger that is never found.
+// (see Triggers.Pick).
+//
+// Each name must be "global" or shaped like a region, so most typos ("globl",
+// "us-central", "us-centrall", "us-central-1") stop bifrost at start-up. The
+// shape is all that is checked: a well-formed name for a region that does not
+// exist, or holds nothing, passes here, and shows up instead as that
+// location's error, or its count of zero triggers, in the start-up log.
+//
+// A list without "global" is accepted, for the day every service has moved to
+// a regional trigger, but it hides every 1st-gen trigger and build; see
+// NoGlobalWarning, which both bifrost and bif print.
 func ParseLocations(s string) ([]string, error) {
 	if strings.TrimSpace(s) == "" {
 		return DefaultLocations(), nil
@@ -90,6 +100,27 @@ func ParseLocations(s string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// NoGlobalWarning is the warning to print when locations leaves out global,
+// and "" when it does not. Leaving it out is allowed, but never silent: with
+// it gone, every 1st-gen trigger and every build one starts is out of sight,
+// so a service still on 1st-gen loses its badge, pipeline link and previews.
+func NoGlobalWarning(locations []string) string {
+	if slices.Contains(locations, Global) {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: %s=%s leaves out %s: 1st-gen triggers and their builds will not be found, so any service still on one has no build status, pipeline link or preview builds",
+		LocationsEnv, strings.Join(locations, ","), Global)
+}
+
+// LocationTimeout bounds each location's part of a read that spans locations
+// (LatestBuilds, Triggers), every page of it included. A location that does
+// not answer in time becomes a LocationError like any other failure, so one
+// hung region costs its own answer and this long, and never holds up the
+// other locations, a page of the web UI, or bifrost's start-up. Five seconds
+// is far above a healthy list call (well under a second) and below the
+// deadlines of the requests that wait on it.
+const LocationTimeout = 5 * time.Second
 
 // isGlobal reports whether location is reached through the legacy paths. An
 // empty location is global: it is what every trigger was before triggers
@@ -165,26 +196,75 @@ type Client interface {
 	// successfully, and what short SHA that build produced. It looks in the
 	// trigger's location.
 	FindSuccessfulBuild(ctx context.Context, trigger Trigger, commit string) (shortSHA string, found bool, err error)
+	// Triggers lists every build trigger in the configured locations, by
+	// name. Like LatestBuilds it returns what the locations that answered
+	// said, with a LocationErrors naming any that did not.
+	Triggers(ctx context.Context) (Triggers, error)
 }
 
 type client struct {
 	svc       *cloudbuild.Service
 	project   string
 	locations []string
+	// timeout is LocationTimeout, a field so this package's tests can
+	// shorten it.
+	timeout time.Duration
 }
 
 // New returns a Client using Application Default Credentials (workload
 // identity in-cluster, gcloud ADC locally). locations is where LatestBuilds
-// looks (see ParseLocations); nil means DefaultLocations.
-func New(ctx context.Context, project string, locations []string) (Client, error) {
-	svc, err := cloudbuild.NewService(ctx)
+// and Triggers look (see ParseLocations); nil means DefaultLocations. opts
+// are passed to the Cloud Build service, which is how a test points the
+// client at a fake.
+func New(ctx context.Context, project string, locations []string, opts ...option.ClientOption) (Client, error) {
+	svc, err := cloudbuild.NewService(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 	if len(locations) == 0 {
 		locations = DefaultLocations()
 	}
-	return &client{svc: svc, project: project, locations: locations}, nil
+	return &client{svc: svc, project: project, locations: locations, timeout: LocationTimeout}, nil
+}
+
+// eachLocation runs read once per configured location, concurrently, each
+// under its own LocationTimeout, and returns the locations' results in
+// configured order plus a LocationErrors for those that failed or ran out of
+// time.
+func eachLocation[T any](ctx context.Context, c *client, read func(ctx context.Context, location string) (T, error)) ([]T, []bool, error) {
+	results := make([]T, len(c.locations))
+	errs := make([]error, len(c.locations))
+	var wg sync.WaitGroup
+	for i, loc := range c.locations {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lctx, cancel := ctx, context.CancelFunc(func() {})
+			if c.timeout > 0 {
+				lctx, cancel = context.WithTimeout(ctx, c.timeout)
+			}
+			defer cancel()
+			results[i], errs[i] = read(lctx, loc)
+			// Say so when it was this location's own bound that ran out,
+			// rather than the caller's: "no answer within 5s" is the
+			// diagnosis, a bare deadline is not.
+			if errs[i] != nil && lctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				errs[i] = fmt.Errorf("no answer within %s: %w", c.timeout, errs[i])
+			}
+		}()
+	}
+	wg.Wait()
+
+	answered := make([]bool, len(c.locations))
+	var failed []LocationError
+	for i, loc := range c.locations {
+		if errs[i] != nil {
+			failed = append(failed, LocationError{Location: loc, Err: errs[i]})
+			continue
+		}
+		answered[i] = true
+	}
+	return results, answered, joinLocationErrors(failed)
 }
 
 // locationPath is a location's resource name, the parent of its triggers and
@@ -263,49 +343,66 @@ func LocationFailed(err error, location string) bool {
 // in the order the locations are configured; Pick decides between them.
 type Triggers map[string][]Trigger
 
-// ListTriggers lists the build triggers in every location. bifrost calls it
-// once at start-up, to know which trigger to run for a preview and which
-// build history each service card links to. nil locations means
-// DefaultLocations.
+// Triggers lists the build triggers in every configured location. bifrost
+// calls it once at start-up, to know which trigger to run for a preview and
+// which build history each service card links to; `bif status` calls it to
+// know where each service builds.
 //
-// global is listed with today's legacy call, every other location with the
-// locations call; one page each, which covers far more triggers than there
-// are services. A location that cannot be listed does not stop the others: the
-// result holds what was found, and the error is a LocationErrors naming what
-// was not.
-func ListTriggers(ctx context.Context, project string, locations []string) (Triggers, error) {
-	svc, err := cloudbuild.NewService(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(locations) == 0 {
-		locations = DefaultLocations()
-	}
-	return listTriggers(ctx, svc, project, locations)
-}
-
-func listTriggers(ctx context.Context, svc *cloudbuild.Service, project string, locations []string) (Triggers, error) {
+// global is listed with the legacy call, every other location with the
+// locations call, concurrently, each to its last page and under its own
+// LocationTimeout. A location that fails or runs out of time does not stop the
+// others: the result holds what was found, and the error is a LocationErrors
+// naming what was not.
+func (c *client) Triggers(ctx context.Context) (Triggers, error) {
+	lists, answered, err := eachLocation(ctx, c, c.triggersIn)
 	out := Triggers{}
-	var failed []LocationError
-	for _, loc := range locations {
-		var resp *cloudbuild.ListBuildTriggersResponse
-		var err error
-		if isGlobal(loc) {
-			resp, err = svc.Projects.Triggers.List(project).Context(ctx).Do()
-		} else {
-			resp, err = svc.Projects.Locations.Triggers.List(locationPath(project, loc)).Context(ctx).Do()
-		}
-		if err != nil {
-			failed = append(failed, LocationError{Location: loc, Err: err})
+	for i, loc := range c.locations {
+		if !answered[i] {
 			continue
 		}
-		for _, t := range resp.Triggers {
+		for _, t := range lists[i] {
 			if t.Name != "" && t.Id != "" {
 				out[t.Name] = append(out[t.Name], Trigger{ID: t.Id, Location: loc})
 			}
 		}
 	}
-	return out, joinLocationErrors(failed)
+	return out, err
+}
+
+// triggersIn is every trigger in one location, page by page. The first
+// page's request is exactly the one bifrost has always sent for global; only
+// the pages after it carry a pageToken.
+func (c *client) triggersIn(ctx context.Context, location string) ([]*cloudbuild.BuildTrigger, error) {
+	var all []*cloudbuild.BuildTrigger
+	token := ""
+	for {
+		var resp *cloudbuild.ListBuildTriggersResponse
+		var err error
+		if isGlobal(location) {
+			call := c.svc.Projects.Triggers.List(c.project)
+			if token != "" {
+				call = call.PageToken(token)
+			}
+			resp, err = call.Context(ctx).Do()
+		} else {
+			call := c.svc.Projects.Locations.Triggers.List(locationPath(c.project, location))
+			if token != "" {
+				call = call.PageToken(token)
+			}
+			resp, err = call.Context(ctx).Do()
+		}
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Triggers...)
+		if resp.NextPageToken == "" {
+			return all, nil
+		}
+		if resp.NextPageToken == token {
+			return nil, fmt.Errorf("trigger list returned the page token %q twice", token)
+		}
+		token = resp.NextPageToken
+	}
 }
 
 // Pick returns the trigger bifrost uses for each of names that exists
@@ -373,28 +470,16 @@ const latestBuildsPageSize = 50
 // missing location would have changed and reads the whole column as
 // unavailable.
 func (c *client) LatestBuilds(ctx context.Context) (map[string]BuildStatus, error) {
-	lists := make([][]*cloudbuild.Build, len(c.locations))
-	errs := make([]error, len(c.locations))
-	var wg sync.WaitGroup
-	for i, loc := range c.locations {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			lists[i], errs[i] = c.listBuilds(ctx, loc, "", latestBuildsPageSize)
-		}()
-	}
-	wg.Wait()
-
-	var answered [][]*cloudbuild.Build
-	var failed []LocationError
-	for i, loc := range c.locations {
-		if errs[i] != nil {
-			failed = append(failed, LocationError{Location: loc, Err: errs[i]})
-			continue
+	lists, answered, err := eachLocation(ctx, c, func(ctx context.Context, loc string) ([]*cloudbuild.Build, error) {
+		return c.listBuilds(ctx, loc, "", latestBuildsPageSize)
+	})
+	var merged [][]*cloudbuild.Build
+	for i := range lists {
+		if answered[i] {
+			merged = append(merged, lists[i])
 		}
-		answered = append(answered, lists[i])
 	}
-	return latestByRepo(newestFirst(answered)), joinLocationErrors(failed)
+	return latestByRepo(newestFirst(merged)), err
 }
 
 // listBuilds is one page of one location's build history, newest first (the

@@ -426,6 +426,8 @@ type fakeRun struct {
 
 func (f *fakeGCB) LatestBuilds(context.Context) (map[string]gcb.BuildStatus, error) { return nil, nil }
 
+func (f *fakeGCB) Triggers(context.Context) (gcb.Triggers, error) { return nil, nil }
+
 func (f *fakeGCB) FindSuccessfulBuild(_ context.Context, trigger gcb.Trigger, commit string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
