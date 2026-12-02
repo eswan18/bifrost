@@ -168,7 +168,9 @@ UUID that is never changed or reassigned). A sign-in is admitted only when the
 ID token's `sub` equals `ALLOWED_SUB`, its `email` equals `ALLOWED_EMAIL`, and
 `email_verified` is `true` (a token without the claim counts as unverified).
 The check runs in the OIDC callback, so no session is minted for anyone else,
-and the subject and email are compared again on every request.
+and the subject and email are compared again on every request. A session that
+stops matching, because `ALLOWED_SUB` or `ALLOWED_EMAIL` changed, is cleared
+and the browser sent to sign in again, where the callback says why it refuses.
 
 The email alone used to decide, and that was not enough: identity has open
 registration and lets unverified accounts sign in, and an account's email can

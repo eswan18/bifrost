@@ -11,7 +11,11 @@ const sessionCtxKey ctxKey = "session"
 
 // RequireAuth returns middleware that ensures the request carries a valid
 // session belonging to the allowed account (see Allowed). Anonymous → redirect
-// to loginPath. Wrong account → 403.
+// to loginPath. Wrong account → the session cookie is cleared and the browser
+// is sent to loginPath too: a session stops being allowed when ALLOWED_SUB or
+// ALLOWED_EMAIL changes, and a bare 403 on every page (logout is POST-only)
+// would leave no way out. This cannot loop: the callback refuses to mint a
+// session for an account that is not allowed, and says why.
 //
 // A session with no subject was minted before bifrost pinned the account by
 // subject, when the email alone decided. Those are not honored: they are sent
@@ -26,7 +30,8 @@ func RequireAuth(sm *SessionManager, allowed Allowed, loginPath string) func(htt
 				return
 			}
 			if !allowed.permits(sess) {
-				http.Error(w, "forbidden", http.StatusForbidden)
+				sm.Clear(w)
+				http.Redirect(w, r, loginPath, http.StatusSeeOther)
 				return
 			}
 			ctx := context.WithValue(r.Context(), sessionCtxKey, sess)

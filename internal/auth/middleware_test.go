@@ -64,9 +64,22 @@ func TestRequireAuthRejectsWrongEmail(t *testing.T) {
 	if called {
 		t.Fatal("handler should not be called")
 	}
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("status = %d, want 403", rec.Code)
+	assertClearedToLogin(t, rec)
+}
+
+// A session that is no longer allowed is cleared and sent to sign in, not
+// left on a 403 page with no way out.
+func assertClearedToLogin(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != testLoginURL {
+		t.Fatalf("got %d to %q, want 303 to %s", rec.Code, rec.Header().Get("Location"), testLoginURL)
 	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie && c.MaxAge < 0 {
+			return
+		}
+	}
+	t.Error("session cookie was not cleared")
 }
 
 // The case subject pinning exists for: a session carrying the allowed email
@@ -77,9 +90,7 @@ func TestRequireAuthRejectsRightEmailWrongSub(t *testing.T) {
 	if called {
 		t.Fatal("handler should not be called")
 	}
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("status = %d, want 403", rec.Code)
-	}
+	assertClearedToLogin(t, rec)
 }
 
 func TestRequireAuthAllowsRightSubAndEmail(t *testing.T) {
