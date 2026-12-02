@@ -1,5 +1,25 @@
 // Package gcb reads recent Google Cloud Build history so the UI can show
-// per-service build status ("building", "build failed").
+// per-service build status ("building", "build failed"), and runs the preview
+// build triggers.
+//
+// # Locations
+//
+// Cloud Build keeps triggers and builds per location. A 1st-gen trigger (a
+// repository connected through the old GitHub App mapping) lives in "global",
+// and so do the builds it starts. A 2nd-gen trigger (a repository linked to a
+// regional repository connection) lives in its connection's region, and its
+// builds run there. The legacy, location-less paths (projects/P/triggers,
+// projects/P/builds) reach global and nothing else — the generated client says
+// so of every one of them — so a regional trigger has to be run, and its
+// builds read, through projects/P/locations/L/....
+//
+// So global keeps the legacy calls, request for request, and every other
+// location uses the locations paths. A fleet configured with global alone
+// talks to Cloud Build exactly as bifrost did before it knew about locations.
+// Which locations to look in is configuration (CLOUD_BUILD_LOCATIONS, see
+// ParseLocations), and each trigger carries the location it was found in, so
+// every service can be in a different one and moving a service is a change to
+// its trigger, not to bifrost.
 package gcb
 
 import (
@@ -7,11 +27,91 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cloudbuild "google.golang.org/api/cloudbuild/v1"
 )
+
+// Global is the location of every 1st-gen trigger and of the builds those
+// triggers start: the only one the legacy paths reach.
+const Global = "global"
+
+// LocationsEnv is the environment variable that lists the Cloud Build
+// locations to look in. bifrost's config and `bif` both read it, so pointing
+// the two at the same locations is one setting, as GCP_PROJECT is.
+const LocationsEnv = "CLOUD_BUILD_LOCATIONS"
+
+// defaultLocations is what an unset LocationsEnv means: global, where every
+// 1st-gen trigger is, and us-central1, the cluster's region, where 2nd-gen
+// triggers go because a 2nd-gen trigger must be in its repository
+// connection's region. Listing a location that holds nothing costs one empty
+// list call per read and changes no answer.
+var defaultLocations = []string{Global, "us-central1"}
+
+// DefaultLocations returns the locations used when LocationsEnv is unset. A
+// fresh slice each call, so no caller can change another's default.
+func DefaultLocations() []string { return slices.Clone(defaultLocations) }
+
+// locationName is what a Cloud Build location id looks like: "global", or a
+// region such as "us-central1" or "europe-west2".
+var locationName = regexp.MustCompile(`^[a-z][a-z0-9-]*[a-z0-9]$`)
+
+// ParseLocations reads LocationsEnv: a comma-separated list such as
+// "global,us-central1". Empty or unset means DefaultLocations. Spaces around a
+// name and empty entries are ignored, and a repeated name counts once; the
+// order is kept, because it is the order of preference between two regions
+// (see Triggers.Pick). Anything that is not a lowercase location id is an
+// error, so a typo stops bifrost at start-up rather than surfacing later as a
+// trigger that is never found.
+func ParseLocations(s string) ([]string, error) {
+	if strings.TrimSpace(s) == "" {
+		return DefaultLocations(), nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		loc := strings.TrimSpace(part)
+		if loc == "" {
+			continue
+		}
+		if !locationName.MatchString(loc) {
+			return nil, fmt.Errorf("%s: %q is not a Cloud Build location (want ids such as %q or %q)", LocationsEnv, loc, Global, "us-central1")
+		}
+		if !slices.Contains(out, loc) {
+			out = append(out, loc)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s=%q names no location", LocationsEnv, s)
+	}
+	return out, nil
+}
+
+// isGlobal reports whether location is reached through the legacy paths. An
+// empty location is global: it is what every trigger was before triggers
+// carried a location, and the zero value of Trigger and BuildRef.
+func isGlobal(location string) bool { return location == "" || location == Global }
+
+// Trigger is one Cloud Build trigger and the location it lives in.
+type Trigger struct {
+	// ID is the trigger's id, a UUID: what the legacy run call takes and what
+	// a builds.list trigger_id filter matches.
+	ID string
+	// Location is Global for a 1st-gen trigger, or a region such as
+	// "us-central1" for a 2nd-gen one. Empty means Global.
+	Location string
+}
+
+// BuildRef is one build and the location it runs in, which is always the
+// location of the trigger that started it.
+type BuildRef struct {
+	ID       string
+	Location string // as Trigger.Location
+}
 
 // BuildStatus is the most recent build for one repo.
 type BuildStatus struct {
@@ -19,7 +119,10 @@ type BuildStatus struct {
 	// FAILURE, INTERNAL_ERROR, TIMEOUT, CANCELLED, EXPIRED.
 	Status string
 	SHA    string // short commit SHA the build is building
-	LogURL string // console link to the build log
+	// LogURL is Cloud Build's own console link to the build log. It is the
+	// API's value, so for a regional build it already names the build's
+	// region.
+	LogURL string
 	// StartTime is when the build began executing (zero while queued);
 	// FinishTime is when it completed (zero while in progress).
 	StartTime  time.Time
@@ -45,66 +148,297 @@ func (b BuildStatus) Failed() bool {
 	return false
 }
 
-// Client provides the latest build per GitHub repo name.
+// Client provides the latest build per GitHub repo name, and runs and follows
+// triggers in whatever location each one lives.
 type Client interface {
+	// LatestBuilds returns the newest mainline build per repo across every
+	// configured location. When some locations could not be read it returns
+	// what the others answered together with a LocationErrors naming the
+	// missing ones; see LocationFailed.
 	LatestBuilds(ctx context.Context) (map[string]BuildStatus, error)
-	// RunTrigger starts the named trigger against branch; returns the build ID.
-	RunTrigger(ctx context.Context, triggerID, branch string) (string, error)
-	// GetBuild fetches one build's current status by ID.
-	GetBuild(ctx context.Context, buildID string) (BuildStatus, error)
-	// FindSuccessfulBuild reports whether triggerID has already built commit
-	// successfully, and what short SHA that build produced.
-	FindSuccessfulBuild(ctx context.Context, triggerID, commit string) (shortSHA string, found bool, err error)
+	// RunTrigger starts trigger against branch, in the trigger's location,
+	// and returns the build it started.
+	RunTrigger(ctx context.Context, trigger Trigger, branch string) (BuildRef, error)
+	// GetBuild fetches one build's current status from its location.
+	GetBuild(ctx context.Context, build BuildRef) (BuildStatus, error)
+	// FindSuccessfulBuild reports whether trigger has already built commit
+	// successfully, and what short SHA that build produced. It looks in the
+	// trigger's location.
+	FindSuccessfulBuild(ctx context.Context, trigger Trigger, commit string) (shortSHA string, found bool, err error)
 }
 
 type client struct {
-	svc     *cloudbuild.Service
-	project string
+	svc       *cloudbuild.Service
+	project   string
+	locations []string
 }
 
 // New returns a Client using Application Default Credentials (workload
-// identity in-cluster, gcloud ADC locally).
-func New(ctx context.Context, project string) (Client, error) {
+// identity in-cluster, gcloud ADC locally). locations is where LatestBuilds
+// looks (see ParseLocations); nil means DefaultLocations.
+func New(ctx context.Context, project string, locations []string) (Client, error) {
 	svc, err := cloudbuild.NewService(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &client{svc: svc, project: project}, nil
+	if len(locations) == 0 {
+		locations = DefaultLocations()
+	}
+	return &client{svc: svc, project: project, locations: locations}, nil
 }
 
-// TriggerIDs returns a map of build-trigger name → trigger ID for the project.
-// bifrost calls this once at startup to build per-service "view build pipeline"
-// links (the console filters build history by trigger ID). All of this
-// project's triggers live in the global region, which the non-regional list
-// endpoint returns; one page covers far more triggers than there are services.
-func TriggerIDs(ctx context.Context, project string) (map[string]string, error) {
+// locationPath is a location's resource name, the parent of its triggers and
+// builds.
+func locationPath(project, location string) string {
+	return "projects/" + project + "/locations/" + location
+}
+
+// ---- locations that could not be read --------------------------------------
+
+// LocationError is one location's failure in a read that spans locations.
+type LocationError struct {
+	Location string
+	Err      error
+}
+
+func (e LocationError) Error() string {
+	return "cloud build location " + e.Location + ": " + e.Err.Error()
+}
+
+func (e LocationError) Unwrap() error { return e.Err }
+
+// LocationErrors is what LatestBuilds and ListTriggers return when some of
+// the configured locations could not be read. Both still return what the
+// other locations answered, so it records which part of the answer is
+// missing, and lets each caller decide whether a partial answer is usable.
+type LocationErrors []LocationError
+
+func (e LocationErrors) Error() string {
+	msgs := make([]string, len(e))
+	for i, le := range e {
+		msgs[i] = le.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e LocationErrors) Unwrap() []error {
+	errs := make([]error, len(e))
+	for i, le := range e {
+		errs[i] = le
+	}
+	return errs
+}
+
+// joinLocationErrors is nil for no failures, so a caller's err != nil check
+// works; a nil LocationErrors held in an error interface would not be nil.
+func joinLocationErrors(errs []LocationError) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return LocationErrors(errs)
+}
+
+// LocationFailed reports whether err, from LatestBuilds or ListTriggers,
+// leaves location's part of the answer unknown. A nil err leaves nothing
+// unknown. An error that names no locations — anything but a LocationErrors —
+// could have hidden any location, so it counts as every one failing.
+func LocationFailed(err error, location string) bool {
+	if err == nil {
+		return false
+	}
+	var le LocationErrors
+	if !errors.As(err, &le) {
+		return true
+	}
+	if location == "" {
+		location = Global
+	}
+	return slices.ContainsFunc(le, func(e LocationError) bool { return e.Location == location })
+}
+
+// ---- triggers ----------------------------------------------------------------
+
+// Triggers is every build trigger found in the configured locations, by
+// name. A name found in more than one location has one entry per location,
+// in the order the locations are configured; Pick decides between them.
+type Triggers map[string][]Trigger
+
+// ListTriggers lists the build triggers in every location. bifrost calls it
+// once at start-up, to know which trigger to run for a preview and which
+// build history each service card links to. nil locations means
+// DefaultLocations.
+//
+// global is listed with today's legacy call, every other location with the
+// locations call; one page each, which covers far more triggers than there
+// are services. A location that cannot be listed does not stop the others: the
+// result holds what was found, and the error is a LocationErrors naming what
+// was not.
+func ListTriggers(ctx context.Context, project string, locations []string) (Triggers, error) {
 	svc, err := cloudbuild.NewService(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := svc.Projects.Triggers.List(project).Context(ctx).Do()
-	if err != nil {
-		return nil, err
+	if len(locations) == 0 {
+		locations = DefaultLocations()
 	}
-	out := make(map[string]string, len(resp.Triggers))
-	for _, t := range resp.Triggers {
-		if t.Name != "" && t.Id != "" {
-			out[t.Name] = t.Id
+	return listTriggers(ctx, svc, project, locations)
+}
+
+func listTriggers(ctx context.Context, svc *cloudbuild.Service, project string, locations []string) (Triggers, error) {
+	out := Triggers{}
+	var failed []LocationError
+	for _, loc := range locations {
+		var resp *cloudbuild.ListBuildTriggersResponse
+		var err error
+		if isGlobal(loc) {
+			resp, err = svc.Projects.Triggers.List(project).Context(ctx).Do()
+		} else {
+			resp, err = svc.Projects.Locations.Triggers.List(locationPath(project, loc)).Context(ctx).Do()
+		}
+		if err != nil {
+			failed = append(failed, LocationError{Location: loc, Err: err})
+			continue
+		}
+		for _, t := range resp.Triggers {
+			if t.Name != "" && t.Id != "" {
+				out[t.Name] = append(out[t.Name], Trigger{ID: t.Id, Location: loc})
+			}
 		}
 	}
-	return out, nil
+	return out, joinLocationErrors(failed)
 }
 
-// LatestBuilds lists recent builds (newest first) and keeps the newest one
-// per repo. One page is plenty: the page covers far more builds than there
-// are services, and a service whose last build fell off the page simply
-// shows no build badge.
+// Pick returns the trigger bifrost uses for each of names that exists
+// anywhere, keyed by name. A name that exists nowhere is simply absent, as it
+// always was.
+//
+// A name can exist in two locations while a service moves from a 1st-gen
+// trigger to a 2nd-gen one: the new regional trigger is made before the old
+// global one is deleted, so the service is never without one. The regional
+// trigger wins. The move only ever goes from global to a region, so the
+// regional trigger is the new one — the one its owner has just made and means
+// to keep — and preferring it means deleting the old one later changes
+// nothing bifrost does. Between two regions, which no planned move produces,
+// the one listed first in CLOUD_BUILD_LOCATIONS wins.
+//
+// For each such name warn gets one line naming every location the name was
+// found in and the one that won, so a duplicate left behind is visible in the
+// start-up log rather than silent.
+func (t Triggers) Pick(names []string, warn func(string)) map[string]Trigger {
+	out := make(map[string]Trigger, len(names))
+	for _, name := range names {
+		found := t[name]
+		if len(found) == 0 {
+			continue
+		}
+		use := found[0]
+		for _, f := range found {
+			if !isGlobal(f.Location) {
+				use = f
+				break
+			}
+		}
+		out[name] = use
+		if len(found) > 1 && warn != nil {
+			where := make([]string, len(found))
+			for i, f := range found {
+				where[i] = fmt.Sprintf("%s (id %s)", f.Location, f.ID)
+			}
+			warn(fmt.Sprintf("cloud build trigger %s exists in %s; using the one in %s (a regional trigger wins over a global one). Delete the other once the move is done.",
+				name, strings.Join(where, " and "), use.Location))
+		}
+	}
+	return out
+}
+
+// ---- latest builds -----------------------------------------------------------
+
+// latestBuildsPageSize is how many builds LatestBuilds reads per location.
+// One page is plenty: the page covers far more builds than there are
+// services, and a service whose last build fell off the page simply shows no
+// build badge.
+const latestBuildsPageSize = 50
+
+// LatestBuilds lists each location's recent builds (newest first), merges
+// them newest first, and keeps the newest one per repo.
+//
+// The locations are read concurrently, one list call each, whatever the
+// number of services: with the default configuration that is two calls where
+// there used to be one, and with global alone it is exactly the one call it
+// always was. A location that fails does not take the others' answers with
+// it — they are returned together with a LocationErrors — because whether a
+// partial answer is usable depends on the caller: the Apps tab keeps it for
+// the services whose trigger lives in a location that answered (see
+// web.Handlers.buildFor), while `bif status` cannot tell which services a
+// missing location would have changed and reads the whole column as
+// unavailable.
 func (c *client) LatestBuilds(ctx context.Context) (map[string]BuildStatus, error) {
-	resp, err := c.svc.Projects.Builds.List(c.project).PageSize(50).Context(ctx).Do()
+	lists := make([][]*cloudbuild.Build, len(c.locations))
+	errs := make([]error, len(c.locations))
+	var wg sync.WaitGroup
+	for i, loc := range c.locations {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lists[i], errs[i] = c.listBuilds(ctx, loc, "", latestBuildsPageSize)
+		}()
+	}
+	wg.Wait()
+
+	var answered [][]*cloudbuild.Build
+	var failed []LocationError
+	for i, loc := range c.locations {
+		if errs[i] != nil {
+			failed = append(failed, LocationError{Location: loc, Err: errs[i]})
+			continue
+		}
+		answered = append(answered, lists[i])
+	}
+	return latestByRepo(newestFirst(answered)), joinLocationErrors(failed)
+}
+
+// listBuilds is one page of one location's build history, newest first (the
+// API's ordering). global uses the legacy call with exactly the parameters
+// bifrost always sent; an empty filter sends none.
+func (c *client) listBuilds(ctx context.Context, location, filter string, pageSize int64) ([]*cloudbuild.Build, error) {
+	var resp *cloudbuild.ListBuildsResponse
+	var err error
+	if isGlobal(location) {
+		call := c.svc.Projects.Builds.List(c.project).PageSize(pageSize)
+		if filter != "" {
+			call = call.Filter(filter)
+		}
+		resp, err = call.Context(ctx).Do()
+	} else {
+		call := c.svc.Projects.Locations.Builds.List(locationPath(c.project, location)).PageSize(pageSize)
+		if filter != "" {
+			call = call.Filter(filter)
+		}
+		resp, err = call.Context(ctx).Do()
+	}
 	if err != nil {
 		return nil, err
 	}
-	return latestByRepo(resp.Builds), nil
+	return resp.Builds, nil
+}
+
+// newestFirst merges per-location build lists, each already newest first,
+// into one list ordered newest first by CreateTime. One list is returned as
+// it came, so a single location's answer is exactly the API's ordering, as it
+// was before there were locations to merge. The sort is stable, so builds
+// with equal (or unparseable) create times keep their locations' order.
+func newestFirst(lists [][]*cloudbuild.Build) []*cloudbuild.Build {
+	if len(lists) == 1 {
+		return lists[0]
+	}
+	var all []*cloudbuild.Build
+	for _, l := range lists {
+		all = append(all, l...)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return parseTime(all[i].CreateTime).After(parseTime(all[j].CreateTime))
+	})
+	return all
 }
 
 // parseTime parses Cloud Build's RFC3339 timestamps; zero time on empty or
@@ -119,8 +453,8 @@ func parseTime(s string) time.Time {
 
 // previewTriggerSuffix is what every preview build's trigger is named with
 // ("{service}-preview-build"). The convention is not incidental: the preview
-// orchestrator looks its trigger IDs up by exactly this name (see
-// preview.Orchestrator.TriggerIDs and main.go's previewTriggerIDs), and
+// orchestrator looks its triggers up by exactly this name (see
+// preview.Orchestrator.Triggers and main.go's previewTriggers), and
 // docs/preview-environments.md's onboarding steps require it, so a preview
 // trigger that didn't match this would already be broken for other reasons.
 const previewTriggerSuffix = "-preview-build"
@@ -138,7 +472,8 @@ func isPreviewBuild(b *cloudbuild.Build) bool {
 }
 
 // latestByRepo maps repo name → newest build. Builds must be ordered newest
-// first (the API's default ordering); the first build seen per repo wins.
+// first (the API's default ordering, or newestFirst's merge); the first build
+// seen per repo wins.
 //
 // Preview builds are excluded outright, not merely ranked below mainline
 // ones. They share their service's REPO_NAME with the mainline builds, so
@@ -162,19 +497,26 @@ func latestByRepo(builds []*cloudbuild.Build) map[string]BuildStatus {
 		if _, ok := out[repo]; ok {
 			continue
 		}
-		out[repo] = BuildStatus{
-			Status:     b.Status,
-			SHA:        b.Substitutions["SHORT_SHA"],
-			LogURL:     b.LogUrl,
-			StartTime:  parseTime(b.StartTime),
-			FinishTime: parseTime(b.FinishTime),
-		}
+		out[repo] = statusOf(b)
 	}
 	return out
 }
 
+func statusOf(b *cloudbuild.Build) BuildStatus {
+	return BuildStatus{
+		Status:     b.Status,
+		SHA:        b.Substitutions["SHORT_SHA"],
+		LogURL:     b.LogUrl,
+		StartTime:  parseTime(b.StartTime),
+		FinishTime: parseTime(b.FinishTime),
+	}
+}
+
+// ---- running a trigger and following its build -------------------------------
+
 // buildIDFromOperation extracts the created build's ID from a trigger-run
-// Operation's metadata (a cloudbuild.BuildOperationMetadata JSON blob).
+// Operation's metadata (a cloudbuild.BuildOperationMetadata JSON blob). The
+// legacy and the regional run calls both answer with this shape.
 func buildIDFromOperation(meta []byte) (string, error) {
 	var m struct {
 		Build struct {
@@ -190,14 +532,58 @@ func buildIDFromOperation(meta []byte) (string, error) {
 	return m.Build.Id, nil
 }
 
-func (c *client) RunTrigger(ctx context.Context, triggerID, branch string) (string, error) {
-	op, err := c.svc.Projects.Triggers.Run(c.project, triggerID,
-		&cloudbuild.RepoSource{BranchName: branch}).Context(ctx).Do()
-	if err != nil {
-		return "", err
+// RunTrigger runs trigger for branch in the trigger's own location.
+//
+// A global trigger keeps the legacy call, whose body is the RepoSource
+// itself. A regional one must be run through the locations path ("the POST
+// request that does not include the location endpoint in the path can only be
+// used when running global triggers"), whose body is a RunBuildTriggerRequest
+// carrying the branch in Source; its projectId and triggerId repeat what the
+// path says, as the API documents them as required. The build runs where its
+// trigger does, so that is the location the returned BuildRef names.
+func (c *client) RunTrigger(ctx context.Context, trigger Trigger, branch string) (BuildRef, error) {
+	var op *cloudbuild.Operation
+	var err error
+	if isGlobal(trigger.Location) {
+		op, err = c.svc.Projects.Triggers.Run(c.project, trigger.ID,
+			&cloudbuild.RepoSource{BranchName: branch}).Context(ctx).Do()
+	} else {
+		op, err = c.svc.Projects.Locations.Triggers.Run(
+			locationPath(c.project, trigger.Location)+"/triggers/"+trigger.ID,
+			&cloudbuild.RunBuildTriggerRequest{
+				ProjectId: c.project,
+				TriggerId: trigger.ID,
+				Source:    &cloudbuild.RepoSource{BranchName: branch},
+			}).Context(ctx).Do()
 	}
-	return buildIDFromOperation(op.Metadata)
+	if err != nil {
+		return BuildRef{}, err
+	}
+	id, err := buildIDFromOperation(op.Metadata)
+	if err != nil {
+		return BuildRef{}, err
+	}
+	return BuildRef{ID: id, Location: trigger.Location}, nil
 }
+
+// GetBuild reads one build from its own location: the legacy call for
+// global, the locations call otherwise.
+func (c *client) GetBuild(ctx context.Context, build BuildRef) (BuildStatus, error) {
+	var b *cloudbuild.Build
+	var err error
+	if isGlobal(build.Location) {
+		b, err = c.svc.Projects.Builds.Get(c.project, build.ID).Context(ctx).Do()
+	} else {
+		b, err = c.svc.Projects.Locations.Builds.Get(
+			locationPath(c.project, build.Location) + "/builds/" + build.ID).Context(ctx).Do()
+	}
+	if err != nil {
+		return BuildStatus{}, err
+	}
+	return statusOf(b), nil
+}
+
+// ---- finding an earlier build of a commit ------------------------------------
 
 // priorBuildPageSize bounds FindSuccessfulBuild's single List call. There is
 // deliberately NO pagination: this is an optimization, and a commit whose
@@ -232,12 +618,16 @@ const priorBuildPageSize = 100
 // returns (see successfulBuildFor). The server-side half is what keeps that
 // page small and relevant; the client-side half is what makes the answer
 // correct.
+//
+// That probing was of the global, legacy list. A regional trigger's builds
+// are listed through the locations path with the same filter.
 func priorBuildFilter(triggerID string) string {
 	return fmt.Sprintf("trigger_id=%q AND status=%q", triggerID, "SUCCESS")
 }
 
-// FindSuccessfulBuild answers "has triggerID already built commit
-// successfully, and what image tag did that build produce?".
+// FindSuccessfulBuild answers "has trigger already built commit
+// successfully, and what image tag did that build produce?", looking in the
+// trigger's own location, where its builds run.
 //
 // found=false with a nil error is the ORDINARY answer, not a failure: most
 // commits have never been built. The three states callers must tell apart are
@@ -254,18 +644,15 @@ func priorBuildFilter(triggerID string) string {
 // already documents: there is no Artifact Registry cleanup policy today, and
 // if one is added, either path fails the same clean way (ImagePullBackOff,
 // caught by the preview's readiness wait).
-func (c *client) FindSuccessfulBuild(ctx context.Context, triggerID, commit string) (string, bool, error) {
-	if triggerID == "" || commit == "" {
+func (c *client) FindSuccessfulBuild(ctx context.Context, trigger Trigger, commit string) (string, bool, error) {
+	if trigger.ID == "" || commit == "" {
 		return "", false, nil
 	}
-	resp, err := c.svc.Projects.Builds.List(c.project).
-		Filter(priorBuildFilter(triggerID)).
-		PageSize(priorBuildPageSize).
-		Context(ctx).Do()
+	builds, err := c.listBuilds(ctx, trigger.Location, priorBuildFilter(trigger.ID), priorBuildPageSize)
 	if err != nil {
 		return "", false, err
 	}
-	shortSHA, found := successfulBuildFor(resp.Builds, commit)
+	shortSHA, found := successfulBuildFor(builds, commit)
 	return shortSHA, found, nil
 }
 
@@ -290,18 +677,4 @@ func successfulBuildFor(builds []*cloudbuild.Build, commit string) (string, bool
 		}
 	}
 	return "", false
-}
-
-func (c *client) GetBuild(ctx context.Context, buildID string) (BuildStatus, error) {
-	b, err := c.svc.Projects.Builds.Get(c.project, buildID).Context(ctx).Do()
-	if err != nil {
-		return BuildStatus{}, err
-	}
-	return BuildStatus{
-		Status:     b.Status,
-		SHA:        b.Substitutions["SHORT_SHA"],
-		LogURL:     b.LogUrl,
-		StartTime:  parseTime(b.StartTime),
-		FinishTime: parseTime(b.FinishTime),
-	}, nil
 }

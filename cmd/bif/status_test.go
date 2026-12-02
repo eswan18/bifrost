@@ -131,8 +131,11 @@ func execStdin(t *testing.T, cluster *fakeCluster, stdin string, args ...string)
 type fakeBuilds struct {
 	byRepo  map[string]gcb.BuildStatus
 	dialErr error // no credentials, no project, ...
-	listErr error // the API answered with an error
-	hang    bool  // never answer; wait for the context instead
+	// listErr is the API answering with an error. byRepo is returned with
+	// it, as the real client returns what the locations that answered said
+	// when another one failed (a gcb.LocationErrors).
+	listErr error
+	hang    bool // never answer; wait for the context instead
 
 	mu    sync.Mutex
 	dials int
@@ -157,10 +160,7 @@ func (f *fakeBuilds) LatestBuilds(ctx context.Context) (map[string]gcb.BuildStat
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.byRepo, nil
+	return f.byRepo, f.listErr
 }
 
 func (f *fakeBuilds) counts() (dials, calls int) {
@@ -1037,6 +1037,19 @@ func TestBuildColumnFailuresLeaveStatusIntact(t *testing.T) {
 			builds:  &fakeBuilds{hang: true},
 			wantErr: "context deadline exceeded",
 		},
+		{
+			// One location failed and another answered. The answer that
+			// came back is NOT shown: bif does not know which location
+			// bifrost's trigger is in, so it cannot know whether that build
+			// is bifrost's newest — a service that moved to a regional
+			// trigger still has its old global builds.
+			name: "one Cloud Build location fails",
+			builds: &fakeBuilds{
+				byRepo:  map[string]gcb.BuildStatus{"bifrost": {Status: "SUCCESS", SHA: "0ld0000", FinishTime: time.Now()}},
+				listErr: gcb.LocationErrors{{Location: "us-central1", Err: errors.New("403 caller lacks cloudbuild.builds.list")}},
+			},
+			wantErr: "cloud build location us-central1",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1088,6 +1101,47 @@ func TestBuildColumnFailuresLeaveStatusIntact(t *testing.T) {
 				t.Errorf("stderr = %q, want it to name %q", errOut, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestBuildLocationsSetting: bif reads the Cloud Build locations from the
+// variable bifrost's own config reads, with the same default, so one setting
+// points both at the same places.
+func TestBuildLocationsSetting(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CLOUD_BUILD_LOCATIONS" {
+				return v
+			}
+			return ""
+		}
+	}
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"", []string{"global", "us-central1"}},
+		{"global", []string{"global"}},
+		{"global,us-central1,europe-west2", []string{"global", "us-central1", "europe-west2"}},
+	} {
+		got, err := buildLocations(env(tc.value))
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("buildLocations(%q) = (%q, %v), want %q", tc.value, got, err, tc.want)
+		}
+	}
+	if _, err := buildLocations(env("US Central")); err == nil {
+		t.Error("buildLocations accepted a value that is not a location")
+	}
+}
+
+// TestDialBuildsRefusesABadLocationsSetting: a value that does not parse fails
+// the dial — before any client, credential or network is touched — so the
+// build column reads unavailable and stderr names the setting, the same
+// degradation as any other dial failure.
+func TestDialBuildsRefusesABadLocationsSetting(t *testing.T) {
+	t.Setenv("CLOUD_BUILD_LOCATIONS", "US Central")
+	if _, err := dialBuilds(context.Background()); err == nil || !strings.Contains(err.Error(), "CLOUD_BUILD_LOCATIONS") {
+		t.Errorf("dialBuilds err = %v, want one naming CLOUD_BUILD_LOCATIONS", err)
 	}
 }
 
@@ -1360,6 +1414,12 @@ func TestAttentionBuildFailureIsNeverAnAllClear(t *testing.T) {
 	}{
 		{"no credentials", &fakeBuilds{dialErr: errors.New("could not find default credentials")}, "could not find default credentials"},
 		{"the API returns an error", &fakeBuilds{listErr: errors.New("403 caller lacks cloudbuild.builds.list")}, "cloudbuild.builds.list"},
+		// A partial answer is no basis for an all-clear either: a newer build
+		// in the location that did not answer could be the finding.
+		{"one Cloud Build location fails", &fakeBuilds{
+			byRepo:  map[string]gcb.BuildStatus{"bifrost": {Status: "SUCCESS", SHA: "abc1234", FinishTime: time.Now()}},
+			listErr: gcb.LocationErrors{{Location: "us-central1", Err: errors.New("403")}},
+		}, "cloud build location us-central1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

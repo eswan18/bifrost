@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/eswan18/bifrost/internal/gcb"
 )
 
 type Config struct {
@@ -24,6 +26,11 @@ type Config struct {
 	// too (RepoFor).
 	GitHubOrg  string
 	GCPProject string // for Cloud Build status; "" disables it
+	// CloudBuildLocations is where bifrost looks for the fleet's build
+	// triggers and their builds (CLOUD_BUILD_LOCATIONS, comma-separated):
+	// "global" for 1st-gen triggers, a region such as "us-central1" for
+	// 2nd-gen ones. Unset means gcb.DefaultLocations. See internal/gcb.
+	CloudBuildLocations []string
 	// DisplayLocation renders timestamps ("today 09:58", next job runs) in the
 	// operator's local time; the cluster and cron schedules run in UTC.
 	DisplayLocation *time.Location
@@ -60,7 +67,7 @@ func Load() (*Config, error) {
 		"SESSION_SECRET", "ARGOCD_NAMESPACE",
 		"GITHUB_ORG", "GCP_PROJECT", "DISPLAY_TIMEZONE",
 		"GITHUB_TOKEN", "NEON_API_KEY", "PREVIEW_API_TOKEN",
-		"PREVIEW_OAUTH_CLIENT_ID",
+		"PREVIEW_OAUTH_CLIENT_ID", gcb.LocationsEnv,
 	} {
 		m[k] = os.Getenv(k)
 	}
@@ -121,6 +128,13 @@ func loadFromMap(m map[string]string) (*Config, error) {
 		return nil, fmt.Errorf("DISPLAY_TIMEZONE %q: %w", tz, err)
 	}
 
+	// Parsed strictly: a location bifrost cannot use is a mistake to stop on
+	// here, not one to find later as a trigger that is never there.
+	locations, err := gcb.ParseLocations(m[gcb.LocationsEnv])
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		HTTPAddress:          addr,
 		BaseURL:              strings.TrimRight(m["BASE_URL"], "/"),
@@ -134,6 +148,7 @@ func loadFromMap(m map[string]string) (*Config, error) {
 		ArgoCDNamespace:      ns,
 		GitHubOrg:            org,
 		GCPProject:           m["GCP_PROJECT"],
+		CloudBuildLocations:  locations,
 		DisplayLocation:      loc,
 		GitHubToken:          m["GITHUB_TOKEN"],
 		GitHubOwnerTokens:    ownerTokens,

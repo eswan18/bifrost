@@ -783,7 +783,7 @@ func TestAppsRendersRepoAndBuildLinks(t *testing.T) {
 	}}
 	h, sess := newTestHandlers(t, k)
 	h.Cfg.GCPProject = "ethans-services"
-	h.TriggerIDs = map[string]string{"foo": "trig-123"}
+	h.Triggers = map[string]gcb.Trigger{"foo": {ID: "trig-123", Location: gcb.Global}}
 	h.Builds = &fakeBuilds{builds: map[string]gcb.BuildStatus{
 		"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/1", FinishTime: time.Now()},
 	}}
@@ -814,7 +814,7 @@ func TestAppsBuildLinksToPipelineWithoutTrackedBuild(t *testing.T) {
 	}}
 	h, sess := newTestHandlers(t, k)
 	h.Cfg.GCPProject = "ethans-services"
-	h.TriggerIDs = map[string]string{"foo": "trig-123"}
+	h.Triggers = map[string]gcb.Trigger{"foo": {ID: "trig-123", Location: gcb.Global}}
 	req := authed(t, "GET", "/apps", "", sess)
 	rec := httptest.NewRecorder()
 	h.Apps(rec, req)
@@ -823,6 +823,124 @@ func TestAppsBuildLinksToPipelineWithoutTrackedBuild(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "console.cloud.google.com/cloud-build/builds") {
 		t.Error("build cell should link to the pipeline history when no build is tracked")
+	}
+}
+
+// mixedFleetHandlers is a fleet mid-transition: foo builds from a 1st-gen,
+// global trigger, gray from a 2nd-gen trigger in us-central1.
+func mixedFleetHandlers(t *testing.T, builds *fakeBuilds) (*Handlers, *auth.Session) {
+	t.Helper()
+	k := &fakeKube{imgs: map[string][]string{
+		"foo-staging": {"reg/foo:abc1234"}, "foo-prod": {"reg/foo:abc1234"},
+		"gray-staging": {"reg/gray:def5678"}, "gray-prod": {"reg/gray:def5678"},
+	}}
+	h, sess := newTestHandlers(t, k)
+	h.Registry = registry.Registry{"foo": {Repo: "foo_repo"}, "gray": {}}
+	h.Cfg.GCPProject = "ethans-services"
+	h.Triggers = map[string]gcb.Trigger{
+		"foo":  {ID: "trig-foo", Location: gcb.Global},
+		"gray": {ID: "trig-gray", Location: "us-central1"},
+	}
+	h.Builds = builds
+	return h, sess
+}
+
+func renderApps(t *testing.T, h *Handlers, sess *auth.Session) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.Apps(rec, authed(t, "GET", "/apps", "", sess))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+// TestAppsBuildCellsForAMixedFleet: a regional service's build shows like any
+// other, linked to the log URL Cloud Build gave it (which names its region),
+// and a regional service with no tracked build links to its pipeline history
+// in its own region rather than in global.
+func TestAppsBuildCellsForAMixedFleet(t *testing.T) {
+	h, sess := mixedFleetHandlers(t, &fakeBuilds{builds: map[string]gcb.BuildStatus{
+		"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/foo-1", FinishTime: time.Now()},
+		"gray":     {Status: "SUCCESS", SHA: "def5678", LogURL: "https://console.example/build;region=us-central1/gray-1", FinishTime: time.Now()},
+	}})
+	body := renderApps(t, h, sess)
+	for _, want := range []string{`href="https://console.example/build/foo-1"`, `href="https://console.example/build;region=us-central1/gray-1"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("apps page is missing %s", want)
+		}
+	}
+
+	h.Builds = &fakeBuilds{builds: map[string]gcb.BuildStatus{}}
+	body = renderApps(t, h, sess)
+	if want := "cloud-build/builds;region=us-central1?project=ethans-services"; !strings.Contains(body, want) {
+		t.Errorf("gray's untracked build cell should link to its pipeline in us-central1 (%s)", want)
+	}
+	if want := "cloud-build/builds;region=global?project=ethans-services"; !strings.Contains(body, want) {
+		t.Errorf("foo's untracked build cell should link to its pipeline in global (%s)", want)
+	}
+}
+
+// TestAppsBuildCellsWhenALocationFails: us-central1 could not be read, global
+// could. foo, whose trigger is global, keeps its build. gray, whose trigger is
+// in us-central1, shows no build — not the stale global build the partial
+// answer still holds for it from before it moved — and links to its pipeline
+// instead, exactly as a Cloud Build outage always looked.
+func TestAppsBuildCellsWhenALocationFails(t *testing.T) {
+	h, sess := mixedFleetHandlers(t, &fakeBuilds{
+		builds: map[string]gcb.BuildStatus{
+			"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/foo-1", FinishTime: time.Now()},
+			"gray":     {Status: "FAILURE", SHA: "0ld0000", LogURL: "https://console.example/build/gray-stale", FinishTime: time.Now()},
+		},
+		err: gcb.LocationErrors{{Location: "us-central1", Err: errors.New("403 caller lacks cloudbuild.builds.list")}},
+	})
+	body := renderApps(t, h, sess)
+	if !strings.Contains(body, `href="https://console.example/build/foo-1"`) {
+		t.Error("foo's build is missing: its location answered")
+	}
+	if strings.Contains(body, "gray-stale") {
+		t.Error("gray shows a build from a location that is not its trigger's, while its own location could not be read")
+	}
+	if want := "cloud-build/builds;region=us-central1?project=ethans-services"; !strings.Contains(body, want) {
+		t.Errorf("gray's build cell should fall back to its pipeline link (%s)", want)
+	}
+}
+
+func TestBuildFor(t *testing.T) {
+	h := &Handlers{
+		Registry: registry.Registry{"foo": {Repo: "foo_repo"}, "gray": {}, "lost": {}},
+		Triggers: map[string]gcb.Trigger{
+			"foo":  {ID: "trig-foo", Location: gcb.Global},
+			"gray": {ID: "trig-gray", Location: "us-central1"},
+		},
+	}
+	builds := map[string]gcb.BuildStatus{
+		"foo_repo": {Status: "SUCCESS", SHA: "foo"},
+		"gray":     {Status: "SUCCESS", SHA: "gray"},
+		"lost":     {Status: "SUCCESS", SHA: "lost"},
+	}
+	regionalDown := gcb.LocationErrors{{Location: "us-central1", Err: errors.New("boom")}}
+	cases := []struct {
+		name string
+		svc  string
+		err  error
+		want string
+	}{
+		{"no failure", "gray", nil, "gray"},
+		{"no failure, no trigger known", "lost", nil, "lost"},
+		{"another location failed", "foo", regionalDown, "foo"},
+		{"its location failed", "gray", regionalDown, ""},
+		// Without its trigger there is no telling which location it builds in.
+		{"its trigger is unknown", "lost", regionalDown, ""},
+		// An error that names no location could have hidden any of them.
+		{"an error naming no location", "foo", errors.New("no credentials"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := h.buildFor(tc.svc, builds, tc.err).SHA; got != tc.want {
+				t.Errorf("buildFor(%s) = %q, want %q", tc.svc, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1091,13 +1209,27 @@ func TestJobsFilterUnknownAppIgnored(t *testing.T) {
 // --- helper unit tests -------------------------------------------------------
 
 func TestBuildPipelineURL(t *testing.T) {
-	got := buildPipelineURL("ethans-services", "trig-123")
+	got := buildPipelineURL("ethans-services", gcb.Trigger{ID: "trig-123", Location: gcb.Global})
 	want := `https://console.cloud.google.com/cloud-build/builds;region=global?project=ethans-services&query=trigger_id%3D%22trig-123%22`
 	if got != want {
 		t.Errorf("buildPipelineURL = %q, want %q", got, want)
 	}
-	if buildPipelineURL("", "trig-123") != "" || buildPipelineURL("ethans-services", "") != "" {
+	if buildPipelineURL("", gcb.Trigger{ID: "trig-123"}) != "" || buildPipelineURL("ethans-services", gcb.Trigger{Location: "us-central1"}) != "" {
 		t.Error("no URL should be built without a project or trigger ID")
+	}
+}
+
+// A 2nd-gen trigger's history is listed under its region in the console, not
+// under global, so the link names the trigger's own region.
+func TestBuildPipelineURLUsesTheTriggersRegion(t *testing.T) {
+	got := buildPipelineURL("ethans-services", gcb.Trigger{ID: "abc", Location: "us-central1"})
+	want := `https://console.cloud.google.com/cloud-build/builds;region=us-central1?project=ethans-services&query=trigger_id%3D%22abc%22`
+	if got != want {
+		t.Errorf("buildPipelineURL = %q, want %q", got, want)
+	}
+	// A trigger with no location is a global one.
+	if got := buildPipelineURL("ethans-services", gcb.Trigger{ID: "abc"}); !strings.Contains(got, ";region=global?") {
+		t.Errorf("buildPipelineURL = %q, want region=global for a trigger with no location", got)
 	}
 }
 
@@ -1139,15 +1271,15 @@ func (f *fakeBuilds) LatestBuilds(_ context.Context) (map[string]gcb.BuildStatus
 	return f.builds, f.err
 }
 
-func (f *fakeBuilds) RunTrigger(_ context.Context, _, _ string) (string, error) {
-	return "", nil
+func (f *fakeBuilds) RunTrigger(_ context.Context, _ gcb.Trigger, _ string) (gcb.BuildRef, error) {
+	return gcb.BuildRef{}, nil
 }
 
-func (f *fakeBuilds) GetBuild(_ context.Context, _ string) (gcb.BuildStatus, error) {
+func (f *fakeBuilds) GetBuild(_ context.Context, _ gcb.BuildRef) (gcb.BuildStatus, error) {
 	return gcb.BuildStatus{}, nil
 }
 
-func (f *fakeBuilds) FindSuccessfulBuild(_ context.Context, _, _ string) (string, bool, error) {
+func (f *fakeBuilds) FindSuccessfulBuild(_ context.Context, _ gcb.Trigger, _ string) (string, bool, error) {
 	return "", false, nil
 }
 

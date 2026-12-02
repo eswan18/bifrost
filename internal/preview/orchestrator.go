@@ -97,12 +97,17 @@ const (
 // Orchestrator{Cfg: ..., Kube: ..., ...} literal is exactly how it's built —
 // the busy-mutex map lazily initializes itself on first use.
 type Orchestrator struct {
-	Cfg        *config.Config
-	Kube       kube.Client
-	GitHub     github.Client
-	Neon       neon.Client
-	Builds     gcb.Client
-	TriggerIDs map[string]string // {svc}-preview-build → Cloud Build trigger ID
+	Cfg    *config.Config
+	Kube   kube.Client
+	GitHub github.Client
+	Neon   neon.Client
+	Builds gcb.Client
+	// Triggers maps "{svc}-preview-build" to that trigger and the Cloud Build
+	// location it lives in, resolved once at start-up (main.go). Running it,
+	// waiting on the build it starts and looking for an earlier build of the
+	// same commit all happen in that location, so a service whose trigger is
+	// 2nd-gen and regional is previewed exactly like a 1st-gen, global one.
+	Triggers map[string]gcb.Trigger
 	// Registry is every previewable service's Neon reference and env
 	// wiring (see registry.yaml); Up and renderAndApply both thread it
 	// into envConfigFor. Normally populated once at startup via
@@ -944,18 +949,21 @@ func (o *Orchestrator) buildMembers(
 	// failure aborts before any waiting: whatever already started keeps
 	// running in Cloud Build, which is harmless (nothing consumes an image
 	// this run won't reach) and much cheaper than cancellation machinery.
-	type startedBuild struct{ svc, buildID string }
+	type startedBuild struct {
+		svc   string
+		build gcb.BuildRef
+	}
 	started := make([]startedBuild, 0, len(needed))
 	for _, svc := range needed {
-		triggerID := o.TriggerIDs[svc+"-preview-build"]
-		if triggerID == "" {
+		trigger := o.Triggers[svc+"-preview-build"]
+		if trigger.ID == "" {
 			return nil, fmt.Errorf("no preview build trigger configured for %s", svc)
 		}
-		buildID, err := o.Builds.RunTrigger(ctx, triggerID, branch)
+		build, err := o.Builds.RunTrigger(ctx, trigger, branch)
 		if err != nil {
 			return nil, fmt.Errorf("starting build for %s: %w", svc, err)
 		}
-		started = append(started, startedBuild{svc: svc, buildID: buildID})
+		started = append(started, startedBuild{svc: svc, build: build})
 	}
 
 	// One goroutine per started build, each writing only its own slot, so the
@@ -968,7 +976,7 @@ func (o *Orchestrator) buildMembers(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			shortSHAs[i], errs[i] = o.awaitBuild(ctx, b.buildID)
+			shortSHAs[i], errs[i] = o.awaitBuild(ctx, b.build)
 		}()
 	}
 	wg.Wait()
@@ -1030,11 +1038,11 @@ func (o *Orchestrator) buildMembers(
 // belongs — reporting it here would fail a run on a lookup, which is exactly
 // what this must never do.
 func (o *Orchestrator) findPriorBuild(ctx context.Context, svc, commit string) (builtImage, bool) {
-	triggerID := o.TriggerIDs[svc+"-preview-build"]
-	if triggerID == "" || commit == "" {
+	trigger := o.Triggers[svc+"-preview-build"]
+	if trigger.ID == "" || commit == "" {
 		return builtImage{}, false
 	}
-	shortSHA, found, err := o.Builds.FindSuccessfulBuild(ctx, triggerID, commit)
+	shortSHA, found, err := o.Builds.FindSuccessfulBuild(ctx, trigger, commit)
 	if err != nil {
 		slog.Warn("preview: looking up an existing build failed; building instead",
 			"service", svc, "commit", commit, "err", err)
@@ -1128,12 +1136,12 @@ func (o *Orchestrator) recordBuiltImages(ctx context.Context, ns string, members
 	}
 }
 
-// awaitBuild polls buildID every buildPollInterval until it reaches a
-// terminal status, returning its short SHA on success. It respects ctx
-// cancellation while waiting between polls.
-func (o *Orchestrator) awaitBuild(ctx context.Context, buildID string) (string, error) {
+// awaitBuild polls build, in its own location, every buildPollInterval
+// until it reaches a terminal status, returning its short SHA on success. It
+// respects ctx cancellation while waiting between polls.
+func (o *Orchestrator) awaitBuild(ctx context.Context, build gcb.BuildRef) (string, error) {
 	for {
-		status, err := o.Builds.GetBuild(ctx, buildID)
+		status, err := o.Builds.GetBuild(ctx, build)
 		if err != nil {
 			return "", fmt.Errorf("checking build status: %w", err)
 		}
@@ -1150,7 +1158,7 @@ func (o *Orchestrator) awaitBuild(ctx context.Context, buildID string) (string, 
 		// plus CANCELLED (deliberate, not a Failed()). Anything other than a
 		// clean SUCCESS means the run doesn't get a usable image.
 		if status.Status != "SUCCESS" {
-			return "", buildFailure(buildID, status)
+			return "", buildFailure(build.ID, status)
 		}
 		return status.SHA, nil
 	}

@@ -30,7 +30,8 @@ type podLister interface {
 var _ podLister = (kube.Client)(nil)
 
 // buildLister is the slice of gcb.Client that `bif status` needs: the whole
-// fleet's most recent builds, in one call. Narrow for the same reason
+// fleet's most recent builds, in one call (one list per configured Cloud Build
+// location underneath, made concurrently). Narrow for the same reason
 // podLister is, and pointedly narrower in one place — gcb.Client can also
 // START builds (RunTrigger), and `bif status` has no business writing to
 // Cloud Build any more than it has business patching an Application.
@@ -105,8 +106,19 @@ type buildCell struct {
 // carrying its one result.
 //
 // ONE call per invocation, for the whole fleet: LatestBuilds returns every
-// repo's newest build in a single API call, so `bif status` costs the same one
-// call whether it renders one service or all seven.
+// repo's newest build from one list per configured Cloud Build location (two
+// by default, run concurrently), so `bif status` costs the same whether it
+// renders one service or all seven.
+//
+// A read that fails in ANY location is a failed read, even though LatestBuilds
+// hands back what the other locations answered. `bif status` does not know
+// which location each service's trigger lives in — it never lists triggers —
+// so it cannot tell which services a missing location would have changed: a
+// service mid-move from a global trigger to a regional one still has old
+// global builds, which a partial answer would show as its newest. So the
+// partial answer is dropped, the column reads unavailable for every service,
+// and stderr names the location; --attention, as for any failed read, does
+// not claim an all-clear.
 //
 // It is started before the cluster connection so the two overlap, and it
 // reports failure through the buildSet instead of writing to stderr itself. A

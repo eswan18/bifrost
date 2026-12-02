@@ -73,11 +73,15 @@ as unknown/absent until it does.
 If you also want a Cloud Build status badge and pipeline link on the card,
 GCP builds must find a Cloud Build trigger literally named `<name>-build`
 (the registry key, not `repo` — see `cmd/bifrost/main.go`'s
-`gcb.TriggerIDs` wiring) — one of the "outside bifrost" pieces below. This
-only applies at all if `GCP_PROJECT` is set (`k8s/base/configmap.yaml`);
-leave it unset fleet-wide to disable build badges entirely.
+`gcb.ListTriggers` wiring), in one of the Cloud Build locations bifrost looks
+in — one of the "outside bifrost" pieces below, and either a 1st-gen trigger
+in `global` or a 2nd-gen one in a region; see "Build triggers: 1st-gen and
+2nd-gen" below. This only applies at all if `GCP_PROJECT` is set
+(`k8s/base/configmap.yaml`); leave it unset fleet-wide to disable build badges
+entirely.
 
-The badge shows the newest **mainline** build only: `gcb.latestByRepo` drops
+The badge shows the newest **mainline** build only, from whichever location
+it ran in: `gcb.latestByRepo` drops
 builds whose `TRIGGER_NAME` ends in `-preview-build`. A preview build carries
 the same `REPO_NAME` as its service's mainline builds, so without that a
 failed preview of someone's branch would light the service's card up as
@@ -105,7 +109,9 @@ Concretely, per service, outside this repo:
 - **A Cloud Build trigger** (`<name>-build`) in the app's own repo, wired to
   its `cloudbuild.yaml`, pushing SHA-tagged images to Artifact Registry.
   Named to match the registry key (see above) if you want the CI-build
-  column to populate.
+  column to populate. 1st-gen (global) or 2nd-gen (regional) — see below;
+  a new service should start on 2nd-gen, as gray does, since the rest of the
+  fleet is moving there.
 - **A `k8s/` tree in the app's own repo** — `base`/`staging`/`prod` overlays
   and an `argocd/applications.yaml` following the namespace/Application
   naming convention above. Someone still has to
@@ -162,6 +168,102 @@ catch a migration that creates a table and forgets to grant the app access, and
 they can only do that if the app connects with the privileges it really has.
 See "`migrateRole:`" in
 [`docs/preview-environments.md`](preview-environments.md).
+
+## Build triggers: 1st-gen and 2nd-gen
+
+Cloud Build keeps triggers per location. A **1st-gen** trigger — a repository
+connected through the old Cloud Build GitHub App mapping, which is how every
+service but gray builds today — lives in `global`, and so do the builds it
+starts. A **2nd-gen** trigger — a repository linked to a regional repository
+connection — lives in its connection's region, and its builds run there.
+Here that region is `us-central1`: a connection cannot be global, and a
+trigger has to be in its repository's region. Cloud Build's older,
+location-less API paths reach `global` only.
+
+bifrost finds both kinds by name, as it always has: `<name>-build` for the
+badge and pipeline link, `<name>-preview-build` for previews. It looks in
+every location listed in **`CLOUD_BUILD_LOCATIONS`**, comma-separated, which
+`k8s/base/configmap.yaml` sets for staging and prod and `bif` reads from your
+shell. Unset, it is `global,us-central1`. Each trigger keeps the location it
+was found in, and everything bifrost does with it happens there: running it
+for a preview branch, waiting on that build, looking for an earlier build of
+the same commit, and the pipeline link, which opens the console on the
+trigger's region. A build's own link is the log URL Cloud Build returns,
+which already names its region. Each service can be in a different location,
+and a new region is an edit to that one setting, not to code.
+
+A `global` trigger is reached with exactly the API calls bifrost made before
+it knew about locations, so nothing changes for a service that stays 1st-gen;
+every other location goes through `projects/<p>/locations/<l>/...`. A value
+that is not a lowercase location id (`global`, `us-central1`,
+`europe-west2`) stops bifrost at start-up, and makes `bif status` report the
+build column unavailable.
+
+The badge reads one list of recent builds per location, concurrently — two
+calls by default where there used to be one, and one with `global` alone —
+matched to services by `REPO_NAME` and merged newest first. When one location
+cannot be read, the Apps tab keeps the builds of services whose trigger is in
+a location that answered and shows no build for the others, the same cell a
+Cloud Build outage has always produced: a service that moved to a region still
+has old builds in `global`, and showing one of those as its latest would be
+wrong. `bif status` does not list triggers, so it cannot tell which services a
+missing location affects; it reads the whole build column as unavailable,
+names the location on stderr, and `--attention` does not claim an all-clear.
+
+### A trigger in both locations
+
+While a service moves, its trigger can exist in `global` and in a region at
+once. bifrost then uses the **regional** one, and logs one line at start-up
+naming both:
+
+    cloud build trigger haruspex-build exists in global (id …) and us-central1 (id …); using the one in us-central1 (a regional trigger wins over a global one). Delete the other once the move is done.
+
+A move only ever goes from global to a region, so the regional trigger is the
+new one, and preferring it means deleting the old one afterwards changes
+nothing bifrost does. Refusing to start, or dropping the name, would leave the
+service without a trigger in the middle of its move, which is what the order
+below exists to prevent. Between two regions, which no planned move produces,
+the one listed first in `CLOUD_BUILD_LOCATIONS` wins. While both exist, both
+mainline triggers fire on a push to `main` and push the same tag twice:
+harmless, but wasteful, so keep that window short.
+
+### bifrost reads triggers once, at start-up
+
+Triggers are listed when bifrost starts and not again. One created, deleted or
+moved while bifrost runs is not seen until it restarts: a new trigger gets no
+pipeline link and no preview builds, and deleting the trigger bifrost picked
+makes preview builds fail with Cloud Build's not-found error. The badge itself
+does not depend on this — it reads builds, not triggers — except when a
+location fails, as above. Restart both environments to pick a change up:
+
+    kubectl rollout restart deployment/bifrost -n bifrost-staging
+    kubectl rollout restart deployment/bifrost -n bifrost-prod
+
+A location that cannot be listed at start-up is logged, and its triggers are
+missing until the next restart; the other locations' are used.
+
+### Moving a service to a 2nd-gen trigger
+
+In this order, which never leaves the service without a working trigger:
+
+1. **Link the repository** to the regional 2nd-gen connection: a
+   `cloudbuildv2.Repository` under it in infra's Pulumi (gray's is the
+   pattern).
+2. **Create the regional triggers** under the same names, `<name>-build`
+   (push to `main`) and, if the service is previewable, `<name>-preview-build`
+   (manual), in the connection's region, building the same files as the same
+   service account. `pulumi up`. Leave the global triggers alone. Check the
+   region is in `CLOUD_BUILD_LOCATIONS`; `us-central1` is by default.
+3. **Check the regional mainline trigger builds**:
+   `gcloud builds triggers run <name>-build --region=us-central1 --branch=main`,
+   and see it succeed and push the image.
+4. **Restart bifrost**, staging and prod. The log line above names the
+   duplicate, and from now on bifrost runs the regional preview trigger and
+   links to the regional history. For a previewable service, one
+   `bif preview up <branch>` proves the regional preview trigger.
+5. **Delete the global triggers**, and the 1st-gen repository mapping if
+   nothing else uses it. bifrost was already using the regional triggers, so
+   nothing it does changes; the warning goes at its next restart.
 
 ## Gotcha: the CLI has its own copy of this file
 

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/eswan18/bifrost/internal/config"
+	"github.com/eswan18/bifrost/internal/gcb"
 )
 
 // These cover a repo whose manifests are not in k8s/base and k8s/staging.
@@ -69,14 +70,14 @@ func newHaruspexMemberDeps(t *testing.T) *testDeps {
 	gc := &fakeGCB{}
 	kc := newFakeKube()
 	o := &Orchestrator{
-		Cfg:        &config.Config{PreviewOAuthClientID: "preview-client-id"},
-		Kube:       kc,
-		GitHub:     gh,
-		Neon:       nc,
-		Builds:     gc,
-		Registry:   testRegistry(t),
-		Fleet:      testFleet(t),
-		TriggerIDs: map[string]string{"haruspex-preview-build": "trig-haruspex"},
+		Cfg:      &config.Config{PreviewOAuthClientID: "preview-client-id"},
+		Kube:     kc,
+		GitHub:   gh,
+		Neon:     nc,
+		Builds:   gc,
+		Registry: testRegistry(t),
+		Fleet:    testFleet(t),
+		Triggers: map[string]gcb.Trigger{"haruspex-preview-build": {ID: "trig-haruspex", Location: gcb.Global}},
 	}
 	return &testDeps{orch: o, kube: kc, github: gh, neon: nc, gcb: gc}
 }

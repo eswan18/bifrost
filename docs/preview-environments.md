@@ -434,7 +434,9 @@ ran `up` for is the symptom.
    same exposure the annotation path above already carries (see "What a skipped
    build does not get you").
 
-   The query itself is one `builds.list` call per uncovered member, filtered
+   The query itself is one `builds.list` call per uncovered member, in the
+   location of the service's preview trigger (see "1st-gen and 2nd-gen
+   preview triggers" below), filtered
    server-side to `trigger_id=<the service's preview trigger> AND
    status="SUCCESS"` over a single bounded page (100), with the **commit
    matched client-side**. The commit is deliberately not pushed into the
@@ -449,7 +451,8 @@ ran `up` for is the symptom.
    "build it", which is the safe direction, and a Cloud Build blip must never
    fail a preview that could simply be built.
 
-   Each build still runs its `{service}-preview-build` trigger and is polled to
+   Each build still runs its `{service}-preview-build` trigger, for the
+   preview's branch and in the trigger's own location, and is polled there to
    a terminal status (`buildPollInterval`, 3s). What changed is that
    `RunTrigger` returns as soon as Cloud Build accepts the build, so **all** the
    triggers are started before **any** of them is waited on: an n-member preview
@@ -460,7 +463,8 @@ ran `up` for is the symptom.
 
    A build that ends in anything but `SUCCESS` fails the preview with the
    build's **console log URL** in `bifrost/error`: `build for footstrike-api:
-   build ended with status FAILURE: https://console.cloud.google.com/cloud-build/builds/…`.
+   build ended with status FAILURE: https://console.cloud.google.com/cloud-build/builds/…`
+   (for a regional build Cloud Build's link reads `builds;region=us-central1/…`).
    The link is the point — a bare status names a symptom and leaves you
    hand-navigating the Cloud Build console guessing which run was yours. If
    Cloud Build returned no log URL, the message carries the build ID instead
@@ -1160,12 +1164,15 @@ changes:
    fails the staging ImageUpdater's `allowTags` regexp so a preview build can
    never accidentally auto-deploy to staging).
 3. **A `{registry key}-preview-build` manual-invocation Cloud Build trigger**
-   in infra's Pulumi (`__main__.py`'s `for preview_key, preview_repo in
-   [...]` loop, pinned to `cloudbuild-preview.yaml` on the repo's `main`) —
-   add a `(key, repo)` pair to that list and `pulumi up`. The trigger's
-   *name* is always the registry key — matching what
-   `Orchestrator.TriggerIDs` looks up (`buildMembers` does
-   `o.TriggerIDs[svc+"-preview-build"]` with `svc` a registry key, never a
+   in infra's Pulumi, pinned to `cloudbuild-preview.yaml` on the repo's
+   `main`. For a 1st-gen (global) service that is `__main__.py`'s `for
+   preview_key, preview_repo in [...]` loop — add a `(key, repo)` pair to
+   that list and `pulumi up`. For a 2nd-gen (regional) service it is a
+   trigger in the repository connection's region, like gray's
+   `gray-preview-build`; see "1st-gen and 2nd-gen preview triggers" below. The
+   trigger's *name* is always the registry key — matching what
+   `Orchestrator.Triggers` looks up (`buildMembers` does
+   `o.Triggers[svc+"-preview-build"]` with `svc` a registry key, never a
    repo) — while the GitHub *repo* it builds from is sourced independently,
    from the pair's second element. For every service today the two are the
    same string, but that's a coincidence, not a rule: until Oct 2026
@@ -1178,9 +1185,32 @@ changes:
    preview's namespace already exists, leaving a zombie `failed` preview
    behind it. The GCP IAM prod bifrost needs to run any preview-build
    trigger (`cloudbuild.builds.editor` + `actAs` on the Cloud Build SA) is
-   already granted once, not per app.
+   already granted once, not per app. Those roles are granted on the project
+   (and the `actAs` on the service account), not per location, so they hold
+   for a regional trigger as for a global one.
 
-That's it — no Go code, no new bifrost endpoint, no orchestrator change.
+That's it — no Go code, no new bifrost endpoint, no orchestrator change. One
+operational step: bifrost lists triggers once, at start-up, so restart it
+(staging and prod) after the trigger exists, or previews of the new service
+fail with "no preview build trigger configured".
+
+### 1st-gen and 2nd-gen preview triggers
+
+A preview trigger can be 1st-gen, in `global`, or 2nd-gen, in its repository
+connection's region (`us-central1`); one preview can hold members of both
+kinds. bifrost finds each `{registry key}-preview-build` by name in every
+location in `CLOUD_BUILD_LOCATIONS` (default `global,us-central1`) and keeps
+the location with it, so step 4's lookup, the run (for the preview's branch,
+which the regional run call carries in its request's `source`) and the polling
+of the build all go to that trigger's location. A global trigger is run with
+exactly the calls bifrost always made.
+
+If a name exists in both `global` and a region — a service partway through its
+move to 2nd-gen — the regional trigger is used and bifrost logs one line at
+start-up naming both. The order for moving a service, which never leaves it
+without a working trigger, and the rest of the rules (a location that cannot
+be listed, when bifrost notices a change) are in "Build triggers: 1st-gen and
+2nd-gen" in [`docs/adding-a-service.md`](adding-a-service.md).
 
 ## Gotchas
 
