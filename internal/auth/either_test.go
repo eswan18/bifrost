@@ -16,7 +16,7 @@ func TestRequireSessionOrBearer(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	handler := RequireSessionOrBearer(sm, "me@example.com", "/auth/login", "s3cret")(next)
+	handler := RequireSessionOrBearer(sm, testAllowed, "/auth/login", "s3cret")(next)
 
 	t.Run("valid bearer passes with no session", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/api/previews", nil)
@@ -56,8 +56,33 @@ func TestRequireSessionOrBearer(t *testing.T) {
 		}
 	})
 
+	// Without a bearer header the session path decides, with the same
+	// account checks as RequireAuth: only the allowed sub gets through.
+	for name, tc := range map[string]struct {
+		sub, header string
+		pass        bool
+	}{
+		"allowed session passes":                  {sub: testSub, pass: true},
+		"wrong-sub session is refused":            {sub: otherSub},
+		"wrong-sub session with lowercase bearer": {sub: otherSub, header: "bearer s3cret"},
+		"wrong-sub session with a Basic header":   {sub: otherSub, header: "Basic czNjcmV0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/api/previews", nil)
+			req.AddCookie(mintSession(t, sm, tc.sub, testEmail))
+			if tc.header != "" {
+				req.Header.Set("Authorization", tc.header)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if tc.pass != (rec.Code == http.StatusNoContent) {
+				t.Fatalf("status = %d, pass = %v", rec.Code, tc.pass)
+			}
+		})
+	}
+
 	t.Run("empty configured token rejects bearer attempts", func(t *testing.T) {
-		h := RequireSessionOrBearer(sm, "me@example.com", "/auth/login", "")(next)
+		h := RequireSessionOrBearer(sm, testAllowed, "/auth/login", "")(next)
 		req := httptest.NewRequest("GET", "/api/previews", nil)
 		req.Header.Set("Authorization", "Bearer anything")
 		rec := httptest.NewRecorder()

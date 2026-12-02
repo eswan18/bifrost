@@ -12,8 +12,8 @@ import (
 // 401, never a login redirect — so misconfigured CLIs fail loudly. Bearer
 // requests carry no session in context; handlers must tolerate a nil
 // SessionFromContext. An empty configured token disables the bearer path.
-func RequireSessionOrBearer(sm *SessionManager, allowedEmail, loginPath, token string) func(http.Handler) http.Handler {
-	sessionAuth := RequireAuth(sm, allowedEmail, loginPath)
+func RequireSessionOrBearer(sm *SessionManager, allowed Allowed, loginPath, token string) func(http.Handler) http.Handler {
+	sessionAuth := RequireAuth(sm, allowed, loginPath)
 	return func(next http.Handler) http.Handler {
 		sessionHandler := sessionAuth(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

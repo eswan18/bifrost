@@ -17,6 +17,10 @@ const sessionCookie = "bifrost_session"
 var cryptoReader = rand.Reader
 
 type Session struct {
+	// Sub is the OIDC subject the session was minted for. Empty in a session
+	// minted before bifrost pinned the account by subject; RequireAuth sends
+	// those to sign in again.
+	Sub      string    `json:"sub"`
 	Email    string    `json:"email"`
 	IssuedAt time.Time `json:"iat"`
 	ID       string    `json:"sid"` // random per-session id; used to derive CSRF
@@ -31,8 +35,9 @@ func NewSessionManager(key []byte, ttl time.Duration) *SessionManager {
 	return &SessionManager{key: key, ttl: ttl}
 }
 
-func (m *SessionManager) Set(w http.ResponseWriter, email string) {
+func (m *SessionManager) Set(w http.ResponseWriter, sub, email string) {
 	sess := Session{
+		Sub:      sub,
 		Email:    email,
 		IssuedAt: time.Now(),
 		ID:       randString(16),

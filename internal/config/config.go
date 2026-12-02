@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -10,9 +11,13 @@ import (
 )
 
 type Config struct {
-	HTTPAddress        string
-	BaseURL            string
-	Env                string // "staging" | "prod"
+	HTTPAddress string
+	BaseURL     string
+	Env         string // "staging" | "prod"
+	// AllowedSub and AllowedEmail name the one identity account that may use
+	// bifrost (see auth.Allowed): its OIDC subject, which is identity's user id,
+	// and the verified email it must also hold. Both are required.
+	AllowedSub         string
 	AllowedEmail       string
 	OIDCIssuerExternal string // browser-facing
 	OIDCIssuerInternal string // server-to-server
@@ -53,6 +58,10 @@ type Config struct {
 	PreviewOAuthClientID string
 }
 
+// uuidPattern is the canonical text form of a UUID, which is how identity
+// writes a user id into the sub claim (and how Postgres prints auth_users.id).
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 // ownerTokenPrefix prefixes the per-owner GitHub token env vars:
 // GITHUB_TOKEN_FOOTSTRIKE holds the token for owner "Footstrike" (matched
 // case-insensitively, so the owner is stored lower-cased).
@@ -61,7 +70,7 @@ const ownerTokenPrefix = "GITHUB_TOKEN_"
 func Load() (*Config, error) {
 	m := map[string]string{}
 	for _, k := range []string{
-		"HTTP_ADDRESS", "BASE_URL", "ENV", "ALLOWED_EMAIL",
+		"HTTP_ADDRESS", "BASE_URL", "ENV", "ALLOWED_SUB", "ALLOWED_EMAIL",
 		"OIDC_ISSUER_EXTERNAL", "OIDC_ISSUER_INTERNAL",
 		"OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET",
 		"SESSION_SECRET", "ARGOCD_NAMESPACE",
@@ -80,8 +89,12 @@ func Load() (*Config, error) {
 }
 
 func loadFromMap(m map[string]string) (*Config, error) {
+	// ALLOWED_SUB is required, not optional-and-open: without it bifrost
+	// would have only an email to authorize on, and refusing to start is the
+	// fail-closed answer. A rollout that forgets it crashloops the new pod
+	// while the old one keeps serving.
 	required := []string{
-		"BASE_URL", "ENV", "ALLOWED_EMAIL",
+		"BASE_URL", "ENV", "ALLOWED_SUB", "ALLOWED_EMAIL",
 		"OIDC_ISSUER_EXTERNAL", "OIDC_ISSUER_INTERNAL",
 		"OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "SESSION_SECRET",
 	}
@@ -96,6 +109,13 @@ func loadFromMap(m map[string]string) (*Config, error) {
 	}
 	if len(m["SESSION_SECRET"]) < 32 {
 		return nil, fmt.Errorf("SESSION_SECRET must be at least 32 bytes")
+	}
+	// Parsed strictly, in the exact form identity puts in the sub claim. A
+	// value with a stray quote or newline (the usual way a Secret Manager
+	// value goes wrong) would otherwise start fine and lock everyone out;
+	// stopping here leaves the previous pod serving. The value is not echoed.
+	if !uuidPattern.MatchString(m["ALLOWED_SUB"]) {
+		return nil, fmt.Errorf("ALLOWED_SUB must be identity's user id (auth_users.id): a lowercase UUID such as 123e4567-e89b-12d3-a456-426614174000, with no quotes or whitespace")
 	}
 
 	addr := m["HTTP_ADDRESS"]
@@ -139,6 +159,7 @@ func loadFromMap(m map[string]string) (*Config, error) {
 		HTTPAddress:          addr,
 		BaseURL:              strings.TrimRight(m["BASE_URL"], "/"),
 		Env:                  m["ENV"],
+		AllowedSub:           m["ALLOWED_SUB"],
 		AllowedEmail:         m["ALLOWED_EMAIL"],
 		OIDCIssuerExternal:   strings.TrimRight(m["OIDC_ISSUER_EXTERNAL"], "/"),
 		OIDCIssuerInternal:   strings.TrimRight(m["OIDC_ISSUER_INTERNAL"], "/"),
