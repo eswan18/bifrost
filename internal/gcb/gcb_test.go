@@ -798,10 +798,10 @@ func TestLocationFailed(t *testing.T) {
 
 // ---- triggers ---------------------------------------------------------------------
 
-// TestListTriggersAcrossLocations: every location is listed — global through
+// TestTriggersAcrossLocations: every location is listed — global through
 // the legacy path, us-central1 through the locations path — and each trigger
 // carries the location it was found in.
-func TestListTriggersAcrossLocations(t *testing.T) {
+func TestTriggersAcrossLocations(t *testing.T) {
 	f := &fakeCloudBuild{triggers: map[string][]*cloudbuild.BuildTrigger{
 		Global: {
 			{Id: "g-bifrost", Name: "bifrost-build"},
@@ -943,9 +943,9 @@ func TestNewBoundsEachLocation(t *testing.T) {
 	}
 }
 
-// TestListTriggersOneLocationFailing: a location that cannot be listed costs
+// TestTriggersOneLocationFailing: a location that cannot be listed costs
 // only its own triggers. The rest are returned, with an error naming it.
-func TestListTriggersOneLocationFailing(t *testing.T) {
+func TestTriggersOneLocationFailing(t *testing.T) {
 	f := &fakeCloudBuild{
 		triggers: map[string][]*cloudbuild.BuildTrigger{
 			Global:        {{Id: "g-bifrost", Name: "bifrost-build"}},

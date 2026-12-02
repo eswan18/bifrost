@@ -191,8 +191,18 @@ func dialBuilds(ctx context.Context) (buildLister, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c, nil
+	return locatedBuilds{Client: c, locations: locations}, nil
 }
+
+// locatedBuilds is the Cloud Build client together with the locations it
+// reads, which `bif status` needs to tell some locations failing from all of
+// them failing (see fetchBuilds).
+type locatedBuilds struct {
+	gcb.Client
+	locations []string
+}
+
+func (l locatedBuilds) Locations() []string { return l.locations }
 
 // buildLocations reads CLOUD_BUILD_LOCATIONS through getenv, so a test can
 // hand it an environment without touching the process's.

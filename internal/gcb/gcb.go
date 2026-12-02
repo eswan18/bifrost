@@ -287,7 +287,7 @@ func (e LocationError) Error() string {
 
 func (e LocationError) Unwrap() error { return e.Err }
 
-// LocationErrors is what LatestBuilds and ListTriggers return when some of
+// LocationErrors is what LatestBuilds and Triggers return when some of
 // the configured locations could not be read. Both still return what the
 // other locations answered, so it records which part of the answer is
 // missing, and lets each caller decide whether a partial answer is usable.
@@ -318,7 +318,7 @@ func joinLocationErrors(errs []LocationError) error {
 	return LocationErrors(errs)
 }
 
-// LocationFailed reports whether err, from LatestBuilds or ListTriggers,
+// LocationFailed reports whether err, from LatestBuilds or Triggers,
 // leaves location's part of the answer unknown. A nil err leaves nothing
 // unknown. An error that names no locations — anything but a LocationErrors —
 // could have hidden any location, so it counts as every one failing.
@@ -459,16 +459,15 @@ const latestBuildsPageSize = 50
 // LatestBuilds lists each location's recent builds (newest first), merges
 // them newest first, and keeps the newest one per repo.
 //
-// The locations are read concurrently, one list call each, whatever the
-// number of services: with the default configuration that is two calls where
-// there used to be one, and with global alone it is exactly the one call it
-// always was. A location that fails does not take the others' answers with
-// it — they are returned together with a LocationErrors — because whether a
-// partial answer is usable depends on the caller: the Apps tab keeps it for
-// the services whose trigger lives in a location that answered (see
-// web.Handlers.buildFor), while `bif status` cannot tell which services a
-// missing location would have changed and reads the whole column as
-// unavailable.
+// The locations are read concurrently, one list call each under its own
+// LocationTimeout, whatever the number of services: with the default
+// configuration that is two calls where there used to be one, and with global
+// alone it is exactly the one call it always was. A location that fails or
+// runs out of time does not take the others' answers with it — they are
+// returned together with a LocationErrors — and both callers keep the builds
+// of services whose trigger lives in a location that answered: the Apps tab
+// (web.Handlers.buildFor) and `bif status` (its buildSet.cellFor, which lists
+// triggers alongside to know where each service builds).
 func (c *client) LatestBuilds(ctx context.Context) (map[string]BuildStatus, error) {
 	lists, answered, err := eachLocation(ctx, c, func(ctx context.Context, loc string) ([]*cloudbuild.Build, error) {
 		return c.listBuilds(ctx, loc, "", latestBuildsPageSize)
