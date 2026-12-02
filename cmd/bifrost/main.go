@@ -122,37 +122,27 @@ func main() {
 	// configured or no credentials shouldn't keep the rest of the app from
 	// starting.
 	var builds gcb.Client
-	var triggerIDs map[string]string
-	// previewTriggerIDs feeds the preview orchestrator: keyed by the FULL
-	// "{service}-preview-build" trigger name (matching
-	// preview.Orchestrator.TriggerIDs' own lookup key), not the bare service
-	// name triggerIDs above uses. Both are resolved from the same trigger
-	// list, just filtered differently.
-	var previewTriggerIDs map[string]string
+	// triggers is each service's mainline trigger, keyed by service name, for
+	// the Apps tab. previewTriggers feeds the preview orchestrator: keyed by
+	// the FULL "{service}-preview-build" trigger name (matching
+	// preview.Orchestrator.Triggers' own lookup key), not the bare service
+	// name. Both are resolved from the same trigger list, just filtered
+	// differently, and each trigger carries the Cloud Build location it was
+	// found in, which is where it is run and its builds are read.
+	var triggers map[string]gcb.Trigger
+	var previewTriggers map[string]gcb.Trigger
 	if cfg.GCPProject != "" {
-		builds, err = gcb.New(context.Background(), cfg.GCPProject)
+		builds, err = gcb.New(context.Background(), cfg.GCPProject, cfg.CloudBuildLocations)
 		if err != nil {
-			log.Printf("cloud build client unavailable, build badges disabled: %v", err)
+			log.Printf("cloud build client unavailable, build badges, pipeline links and preview builds disabled: %v", err)
 			builds = nil
 		}
-		// Trigger IDs are static infra; resolve them once so each service card
-		// can link to its build pipeline. Keyed by the "{service}-build"
-		// convention all triggers follow.
-		if names, err := gcb.TriggerIDs(context.Background(), cfg.GCPProject); err != nil {
-			log.Printf("cloud build triggers unavailable, pipeline links disabled: %v", err)
-		} else {
-			triggerIDs = make(map[string]string, len(fleet))
-			for _, svc := range fleet.Names() {
-				if id, ok := names[svc+"-build"]; ok {
-					triggerIDs[svc] = id
-				}
-			}
-			previewTriggerIDs = make(map[string]string, len(reg))
-			for _, svc := range reg.Names() {
-				if id, ok := names[svc+"-preview-build"]; ok {
-					previewTriggerIDs[svc+"-preview-build"] = id
-				}
-			}
+		// Triggers are infra; resolve them once, by name, in every configured
+		// location: see resolveTriggers, which also says what a location that
+		// fails or hangs here costs, and why a restart picks up a change.
+		if builds != nil {
+			triggers, previewTriggers = resolveTriggers(context.Background(), builds,
+				cfg.CloudBuildLocations, fleet.Names(), reg.Names(), log.Printf)
 		}
 	}
 
@@ -171,7 +161,7 @@ func main() {
 
 	sm := auth.NewSessionManager(cfg.SessionSecret, 12*time.Hour)
 	authH := &auth.Handlers{OIDC: oidcClient, Session: sm, RenderError: renderError}
-	webH := &web.Handlers{Cfg: cfg, Registry: fleet, Kube: kc, Builds: builds, TriggerIDs: triggerIDs, Renderer: rend}
+	webH := &web.Handlers{Cfg: cfg, Registry: fleet, Kube: kc, Builds: builds, Triggers: triggers, Renderer: rend}
 
 	// What a promotion would ship, and which of it nobody has read
 	// (internal/commitlog), from the same GitHub tokens the preview control
@@ -192,14 +182,14 @@ func main() {
 	var orch *preview.Orchestrator
 	if kc != nil && builds != nil && ghClient != nil && neonClient != nil && len(reg) > 0 {
 		orch = &preview.Orchestrator{
-			Cfg:        cfg,
-			Kube:       kc,
-			GitHub:     ghClient,
-			Neon:       neonClient,
-			Builds:     builds,
-			TriggerIDs: previewTriggerIDs,
-			Registry:   reg,
-			Fleet:      fleet,
+			Cfg:      cfg,
+			Kube:     kc,
+			GitHub:   ghClient,
+			Neon:     neonClient,
+			Builds:   builds,
+			Triggers: previewTriggers,
+			Registry: reg,
+			Fleet:    fleet,
 		}
 		webH.Orch = orch
 	}

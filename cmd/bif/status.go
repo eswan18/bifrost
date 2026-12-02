@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -30,17 +31,21 @@ type podLister interface {
 var _ podLister = (kube.Client)(nil)
 
 // buildLister is the slice of gcb.Client that `bif status` needs: the whole
-// fleet's most recent builds, in one call. Narrow for the same reason
-// podLister is, and pointedly narrower in one place — gcb.Client can also
-// START builds (RunTrigger), and `bif status` has no business writing to
+// fleet's most recent builds, in one call (one list per configured Cloud Build
+// location underneath, made concurrently), the triggers that say where each
+// service builds, and which locations those reads cover. Narrow for the same
+// reason podLister is, and pointedly narrower in one place — gcb.Client can
+// also START builds (RunTrigger), and `bif status` has no business writing to
 // Cloud Build any more than it has business patching an Application.
 type buildLister interface {
 	LatestBuilds(ctx context.Context) (map[string]gcb.BuildStatus, error)
+	Triggers(ctx context.Context) (gcb.Triggers, error)
+	Locations() []string
 }
 
-// gcb.Client has to satisfy buildLister, for the same reason kube.Client has
-// to satisfy podLister.
-var _ buildLister = (gcb.Client)(nil)
+// What dialBuilds returns has to satisfy buildLister, for the same reason
+// kube.Client has to satisfy podLister.
+var _ buildLister = locatedBuilds{}
 
 // digestResolver is the slice of the registry `bif status --attention` needs:
 // one image reference in, the digest of the IMAGE MANIFEST behind it out. It is
@@ -70,12 +75,22 @@ var _ digestResolver = (*oci.Resolver)(nil)
 var buildLookupTimeout = 3 * time.Second
 
 // buildSet is one `bif status` invocation's entire view of Cloud Build: every
-// repo's most recent build, plus whether the read happened at all. err is
+// repo's most recent build, plus whether the read happened at all, and the
+// triggers that say which location each service builds in. Errors are
 // carried rather than printed by the reader — see fetchBuilds.
 type buildSet struct {
 	byRepo map[string]gcb.BuildStatus
-	known  bool
-	err    error
+	// known is whether any location answered. err is nil when every one did,
+	// a gcb.LocationErrors naming the missing ones when only some did, and
+	// the whole read's failure when known is false.
+	known bool
+	err   error
+	// triggers is every trigger found, triggersErr why some (or all) could
+	// not be listed; see buildsIn.
+	triggers    gcb.Triggers
+	triggersErr error
+	// locations is where the read looked.
+	locations []string
 }
 
 // cellFor picks one service's build out of the set. The key is the REPO name,
@@ -84,11 +99,60 @@ type buildSet struct {
 // asset-manager's did until it became sensibility) a lookup by service name
 // silently finds no build while looking perfectly correct for the others. registry.RepoFor is the mapping;
 // internal/web/fleet.go resolves the same key the same way for the Apps tab.
-func (s buildSet) cellFor(repo string) buildCell {
+//
+// When some locations could not be read, a service's cell is known only if it
+// builds in a location that answered (buildsIn). Any other service's newest
+// build may be in the missing location, and the partial answer may hold an
+// older one — a service that moved to a regional trigger still has its old
+// global builds — so its cell reads unavailable rather than wrong. This is the
+// rule the Apps tab applies (web.Handlers.buildFor).
+func (s buildSet) cellFor(app, repo string) buildCell {
 	if !s.known {
 		return buildCell{}
 	}
+	if s.err != nil {
+		loc, ok := s.buildsIn(app)
+		if !ok || gcb.LocationFailed(s.err, loc) {
+			return buildCell{}
+		}
+	}
 	return buildCell{status: s.byRepo[repo], known: true}
+}
+
+// buildsIn is the location app's mainline builds run in: that of its
+// "{app}-build" trigger, picked as bifrost picks it (a regional trigger over a
+// global one). A service with no such trigger builds in global, as every
+// service did before there were locations — but only when every location's
+// trigger list answered, since otherwise its trigger may be in one that did
+// not, and then ok is false.
+//
+// bif learns this by listing triggers alongside the builds, the same call
+// bifrost makes at start-up, rather than from a field in the registry: Cloud
+// Build stays the one record of where a service builds, so moving one needs
+// no registry edit and no new bif, and the read needs only the role the build
+// list already needs.
+func (s buildSet) buildsIn(app string) (location string, ok bool) {
+	name := app + "-build"
+	if t, found := s.triggers.Pick([]string{name}, nil)[name]; found {
+		return t.Location, true
+	}
+	if s.triggersErr != nil {
+		return "", false
+	}
+	return gcb.Global, true
+}
+
+// missing lists the locations the build read could not reach, in order.
+func (s buildSet) missing() []string {
+	var le gcb.LocationErrors
+	if !errors.As(s.err, &le) {
+		return nil
+	}
+	out := make([]string, len(le))
+	for i, e := range le {
+		out[i] = e.Location
+	}
+	return out
 }
 
 // buildCell is one service's build as the status table shows it. known is
@@ -104,9 +168,17 @@ type buildCell struct {
 // fetchBuilds starts the fleet-wide Cloud Build read and hands back a channel
 // carrying its one result.
 //
-// ONE call per invocation, for the whole fleet: LatestBuilds returns every
-// repo's newest build in a single API call, so `bif status` costs the same one
-// call whether it renders one service or all seven.
+// ONE read per invocation, for the whole fleet: LatestBuilds returns every
+// repo's newest build from one list per configured Cloud Build location (two
+// by default), and the trigger list that says where each service builds runs
+// alongside it, one list per location again, so `bif status` costs the same
+// whether it renders one service or all seven, and all of it runs at once
+// inside buildLookupTimeout.
+//
+// When some locations answer and others do not, the answer is kept, and
+// cellFor decides per service which builds it can still vouch for. Only when
+// no location answered is the read a failure as a whole, exactly as before
+// there were locations.
 //
 // It is started before the cluster connection so the two overlap, and it
 // reports failure through the buildSet instead of writing to stderr itself. A
@@ -123,12 +195,25 @@ func fetchBuilds(ctx context.Context, dial func(context.Context) (buildLister, e
 			ch <- buildSet{err: err}
 			return
 		}
-		byRepo, err := builds.LatestBuilds(ctx)
-		if err != nil {
-			ch <- buildSet{err: err}
-			return
+		set := buildSet{locations: builds.Locations()}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			set.byRepo, set.err = builds.LatestBuilds(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			set.triggers, set.triggersErr = builds.Triggers(ctx)
+		}()
+		wg.Wait()
+		set.known = set.err == nil || slices.ContainsFunc(set.locations, func(loc string) bool {
+			return !gcb.LocationFailed(set.err, loc)
+		})
+		if !set.known {
+			set.byRepo = nil
 		}
-		ch <- buildSet{byRepo: byRepo, known: true}
+		ch <- set
 	}()
 	return ch
 }
@@ -274,12 +359,24 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 	var set buildSet
 	if builds != nil {
 		set = <-builds
-		if set.err != nil {
-			// Reported, then carried on from, exactly as a failed pod List is:
-			// the build column degrades to unknown and nothing else about the
-			// command changes. Once per invocation, not once per service, and
-			// on stderr so stdout stays what it was.
+		if w := gcb.NoGlobalWarning(set.locations); w != "" && set.locations != nil {
+			outf(stderr, "%s\n", w)
+		}
+		switch {
+		case set.err != nil && !set.known:
+			// Reported, then carried on from, exactly as a failed pod List
+			// is: the build column degrades to unknown and nothing else about
+			// the command changes. Once per invocation, not once per service,
+			// and on stderr so stdout stays what it was.
 			outf(stderr, "Warning: could not read Cloud Build status: %v\n", set.err)
+		case set.err != nil:
+			// Some locations answered: only the services that build in the
+			// others lose their cell (see cellFor).
+			outf(stderr, "Warning: could not read Cloud Build status: %v; services that build there show (build status unavailable)\n", set.err)
+			var le gcb.LocationErrors
+			if set.triggersErr != nil && !errors.As(set.triggersErr, &le) {
+				outf(stderr, "Warning: could not list Cloud Build triggers: %v\n", set.triggersErr)
+			}
 		}
 	}
 
@@ -294,7 +391,7 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 		services = append(services, newServiceStatus(app,
 			envOf(deployedPods(ctx, cluster, stderr, app+"-staging")),
 			envOf(deployedPods(ctx, cluster, stderr, app+"-prod")),
-			set.cellFor(reg.RepoFor(app))))
+			set.cellFor(app, reg.RepoFor(app))))
 	}
 
 	// What each out-of-sync service would ship, for the two tiers that have
@@ -848,6 +945,23 @@ const attentionSkippedNote = "! Cloud Build could not be read, so two of the fou
 	"    whether a build is running now, and whether a successful build never reached staging.\n" +
 	"  This is NOT an all-clear."
 
+// attentionPartialNote is what stdout says when some Cloud Build locations
+// could not be read: which ones, and which services lost the two build checks
+// because of it. Like attentionSkippedNote it is on stdout and ends the same
+// way, since it is just as much not an all-clear.
+func attentionPartialNote(missing, skipped []string) string {
+	where := strings.Join(missing, ", ")
+	if len(skipped) == 0 {
+		return "! Cloud Build could not be read in " + where + ". No service checked here builds there,\n" +
+			"  but a build there could not have been seen.\n" +
+			"  This is NOT an all-clear."
+	}
+	return "! Cloud Build could not be read in " + where + ", so for " + strings.Join(skipped, ", ") +
+		" two of the four checks did not run:\n" +
+		"    whether a build is running now, and whether a successful build never reached staging.\n" +
+		"  This is NOT an all-clear."
+}
+
 // attentionAllClear is the positive answer, printed only when all four checks
 // ran and none fired. It is a line rather than silence on purpose: this mode
 // exists to be trusted, so it always says which of its three outcomes it
@@ -889,7 +1003,7 @@ func attentionReport(ctx context.Context, stdout, stderr io.Writer, cluster podL
 		st := appState{
 			staging: normalize(deployedImages(ctx, cluster, stderr, app+"-staging")),
 			prod:    normalize(deployedImages(ctx, cluster, stderr, app+"-prod")),
-			build:   set.cellFor(reg.RepoFor(app)),
+			build:   set.cellFor(app, reg.RepoFor(app)),
 		}
 		states[app] = st
 		if c, ok := stalledSyncCandidate(st.staging, st.build); ok {
@@ -931,6 +1045,20 @@ func attentionReport(ctx context.Context, stdout, stderr io.Writer, cluster podL
 
 	if !set.known {
 		outln(stdout, attentionSkippedNote)
+		return 1
+	}
+	// Some locations answered. The services that build in them were checked
+	// in full; those that do not lost the two build checks. Either way the run
+	// cannot be an all-clear: a build in a missing location could not be
+	// seen, even by a service this run did not expect to build there.
+	if missing := set.missing(); len(missing) > 0 {
+		var skipped []string
+		for _, app := range apps {
+			if !states[app].build.known {
+				skipped = append(skipped, app)
+			}
+		}
+		outln(stdout, attentionPartialNote(missing, skipped))
 		return 1
 	}
 	// Informational lines are printed and then not counted. The exit code is a

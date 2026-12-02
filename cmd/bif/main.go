@@ -172,16 +172,42 @@ const defaultGCPProject = "ethans-services"
 // Credentials (gcloud ADC locally). Its failure is not the command's failure:
 // statusCmd renders the column as unavailable and carries on, so an operator
 // with no gcloud login still gets the deployment status they came for.
+//
+// The Cloud Build locations to read come from CLOUD_BUILD_LOCATIONS, the
+// variable bifrost's own config reads, with the same default (global, where
+// 1st-gen triggers build, and us-central1, where 2nd-gen ones do); see
+// buildLocations. A value that does not parse is a dial failure like any
+// other: the column reads unavailable and stderr says why.
 func dialBuilds(ctx context.Context) (buildLister, error) {
 	project := os.Getenv("GCP_PROJECT")
 	if project == "" {
 		project = defaultGCPProject
 	}
-	c, err := gcb.New(ctx, project)
+	locations, err := buildLocations(os.Getenv)
 	if err != nil {
 		return nil, err
 	}
-	return c, nil
+	c, err := gcb.New(ctx, project, locations)
+	if err != nil {
+		return nil, err
+	}
+	return locatedBuilds{Client: c, locations: locations}, nil
+}
+
+// locatedBuilds is the Cloud Build client together with the locations it
+// reads, which `bif status` needs to tell some locations failing from all of
+// them failing (see fetchBuilds).
+type locatedBuilds struct {
+	gcb.Client
+	locations []string
+}
+
+func (l locatedBuilds) Locations() []string { return l.locations }
+
+// buildLocations reads CLOUD_BUILD_LOCATIONS through getenv, so a test can
+// hand it an environment without touching the process's.
+func buildLocations(getenv func(string) string) ([]string, error) {
+	return gcb.ParseLocations(getenv(gcb.LocationsEnv))
 }
 
 // dialDigests opens the Artifact Registry reader `bif status --attention` uses

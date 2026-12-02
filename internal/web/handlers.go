@@ -27,11 +27,16 @@ type Handlers struct {
 	// staging/prod URLs. assembleFleet iterates Registry.Names() (replacing
 	// the old Cfg.Services) and looks up each service's repo/URLs from it
 	// (replacing Cfg.RepoFor/StagingURLs/ProdURLs).
-	Registry   registry.Registry
-	Kube       kube.Client
-	Builds     gcb.Client        // nil → build badges disabled
-	TriggerIDs map[string]string // service → Cloud Build trigger ID, for pipeline links; nil → links omitted
-	Renderer   *Renderer
+	Registry registry.Registry
+	Kube     kube.Client
+	Builds   gcb.Client // nil → build badges disabled
+	// Triggers maps each service to its mainline ("{svc}-build") Cloud Build
+	// trigger and the location it lives in, resolved once at start-up. It
+	// gives the pipeline link its trigger and region, and tells buildFor
+	// which services a partial Cloud Build read still answers for. nil →
+	// links omitted.
+	Triggers map[string]gcb.Trigger
+	Renderer *Renderer
 	// Orch backs the mutating preview endpoints (previews_mutate.go). nil
 	// means the preview control plane's config is absent/incomplete — those
 	// endpoints answer 503 rather than running a half-wired flow. Typed as
@@ -592,14 +597,20 @@ func backTo(r *http.Request) string {
 }
 
 // buildPipelineURL links a service to its Cloud Build trigger's build history
-// in the GCP console. Returns "" when the project or trigger ID is unknown so
-// the template omits the link.
-func buildPipelineURL(project, triggerID string) string {
-	if project == "" || triggerID == "" {
+// in the GCP console, in the trigger's own region: the console lists one
+// region's builds at a time, so a 2nd-gen trigger's history is under its
+// region, not under global. Returns "" when the project or trigger is unknown
+// so the template omits the link.
+func buildPipelineURL(project string, trigger gcb.Trigger) string {
+	if project == "" || trigger.ID == "" {
 		return ""
 	}
-	return "https://console.cloud.google.com/cloud-build/builds;region=global?project=" +
-		url.QueryEscape(project) + "&query=" + url.QueryEscape(`trigger_id="`+triggerID+`"`)
+	region := trigger.Location
+	if region == "" {
+		region = gcb.Global
+	}
+	return "https://console.cloud.google.com/cloud-build/builds;region=" + url.PathEscape(region) + "?project=" +
+		url.QueryEscape(project) + "&query=" + url.QueryEscape(`trigger_id="`+trigger.ID+`"`)
 }
 
 // repoURL links to a service's GitHub source repo.

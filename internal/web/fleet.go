@@ -226,6 +226,7 @@ func (h *Handlers) assembleFleet(ctx context.Context) *fleet {
 
 	var argo map[string]kube.AppStatus
 	var builds map[string]gcb.BuildStatus
+	var buildsErr error
 	var pods []kube.PodInfo
 	var rsets []kube.ReplicaSetInfo
 	var cronjobs []kube.CronJobInfo
@@ -249,7 +250,7 @@ func (h *Handlers) assembleFleet(ctx context.Context) *fleet {
 		if err != nil {
 			slog.Warn("list cloud builds failed", "error", err)
 		}
-		builds = b
+		builds, buildsErr = b, err
 	}()
 	go func() {
 		defer wg.Done()
@@ -290,7 +291,7 @@ func (h *Handlers) assembleFleet(ctx context.Context) *fleet {
 	names := h.Registry.Names()
 	apps := make([]appView, len(names))
 	for i, svc := range names {
-		apps[i] = h.assembleApp(svc, now, argo, builds, raws[svc+"-staging"], raws[svc+"-prod"])
+		apps[i] = h.assembleApp(svc, now, argo, h.buildFor(svc, builds, buildsErr), raws[svc+"-staging"], raws[svc+"-prod"])
 	}
 
 	h.attachChanges(ctx, apps)
@@ -333,9 +334,39 @@ func groupByNamespace(pods []kube.PodInfo, rsets []kube.ReplicaSetInfo, cronjobs
 	return m
 }
 
+// buildFor picks svc's newest build out of the fleet-wide read.
+//
+// Cloud Build is read per location (see gcb.LatestBuilds), and when one
+// location fails the others' builds still arrive, alongside an error naming
+// the one that did not. That partial answer is used the way a failed List is
+// everywhere else on this page: only the services it affects degrade. A
+// service keeps its build when the location of its trigger answered. One
+// whose location failed gets no build at all, the same cell a Cloud Build
+// outage has always produced, because the newest build that was found need
+// not be its newest build: a service mid-move from a global trigger to a
+// regional one still has its old global builds, and showing one of those as
+// current would be wrong where showing nothing is merely incomplete.
+//
+// A service with no resolved trigger is taken to build in global, as every
+// service did before there were locations, so a region failing does not cost
+// it its build. (Its trigger may be missing because its location could not
+// be listed at start-up; then its cell is "none" either way.)
+func (h *Handlers) buildFor(svc string, builds map[string]gcb.BuildStatus, err error) gcb.BuildStatus {
+	if err != nil {
+		location := gcb.Global
+		if t, ok := h.Triggers[svc]; ok {
+			location = t.Location
+		}
+		if gcb.LocationFailed(err, location) {
+			return gcb.BuildStatus{}
+		}
+	}
+	return builds[h.Registry.RepoFor(svc)]
+}
+
 // assembleApp derives one service's full view from its two environments' raw
 // reads. Pure derivation — all cluster I/O happens up front in assembleFleet.
-func (h *Handlers) assembleApp(svc string, now time.Time, argo map[string]kube.AppStatus, builds map[string]gcb.BuildStatus, sRaw, pRaw envRaw) appView {
+func (h *Handlers) assembleApp(svc string, now time.Time, argo map[string]kube.AppStatus, build gcb.BuildStatus, sRaw, pRaw envRaw) appView {
 	org := h.Registry.OwnerFor(svc, h.Cfg.GitHubOrg)
 	repo := h.Registry.RepoFor(svc)
 	loc := h.Cfg.DisplayLocation
@@ -377,10 +408,12 @@ func (h *Handlers) assembleApp(svc string, now time.Time, argo map[string]kube.A
 	a.PromoteNote = "prod is " + prod.Label + " · staging is " + staging.Label
 
 	// Build. When no build is tracked (no LogURL), fall back to the pipeline
-	// history so the BUILD cell still links somewhere useful.
-	a.Build = buildViewFor(builds[repo], now, loc)
+	// history so the BUILD cell still links somewhere useful. A tracked
+	// build's link is Cloud Build's own LogURL, which already names the
+	// build's region.
+	a.Build = buildViewFor(build, now, loc)
 	if a.Build.URL == "" {
-		a.Build.URL = buildPipelineURL(h.Cfg.GCPProject, h.TriggerIDs[svc])
+		a.Build.URL = buildPipelineURL(h.Cfg.GCPProject, h.Triggers[svc])
 	}
 
 	// Jobs across both environments.

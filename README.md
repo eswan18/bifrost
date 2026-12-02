@@ -106,7 +106,12 @@ deploys to `<app>-staging` and `<app>-prod` namespaces, its ArgoCD
 `Application`s are named `<app>-staging` / `<app>-prod` and pin images via
 `spec.source.kustomize.images`, images are tagged by commit SHA, and staging
 is auto-updated by ArgoCD Image Updater. The CI-build column is Google Cloud
-Build-specific and optional — leave `GCP_PROJECT` unset to disable it. Every
+Build-specific and optional — leave `GCP_PROJECT` unset to disable it. Build
+triggers are found by name (`<app>-build`, `<app>-preview-build`) in every
+Cloud Build location listed in `CLOUD_BUILD_LOCATIONS` (default
+`global,us-central1`): `global` for 1st-gen triggers, a region for 2nd-gen
+ones, each service wherever its own trigger is. See "Build triggers: 1st-gen
+and 2nd-gen" in `docs/adding-a-service.md`. Every
 app bifrost knows about — its repo, public URLs, and whether it's
 previewable — is one entry in `internal/registry/registry.yaml`; see
 `docs/adding-a-service.md` for what's bifrost's to configure versus what
@@ -134,7 +139,9 @@ Requires these env vars to run (see `internal/config/config.go`):
     SESSION_SECRET=$(openssl rand -base64 32)
 
 Optional ones turn features on or override defaults. `GCP_PROJECT` enables the
-CI-build column. `GITHUB_TOKEN`, `NEON_API_KEY`, `PREVIEW_API_TOKEN` and
+CI-build column, and `CLOUD_BUILD_LOCATIONS` (comma-separated, default
+`global,us-central1`) says which Cloud Build locations to find triggers and
+builds in. `GITHUB_TOKEN`, `NEON_API_KEY`, `PREVIEW_API_TOKEN` and
 `PREVIEW_OAUTH_CLIENT_ID` are what preview environments need. For a service
 whose registry entry sets `owner:`, `GITHUB_TOKEN_<OWNER>` (e.g.
 `GITHUB_TOKEN_FOOTSTRIKE`) supplies the token for that owner's repos, because a
@@ -389,12 +396,17 @@ the build's duration and log link:
 The build cell (`◌` in flight, `✓` succeeded, `✗` failed) is **information,
 never a verdict**: a failed build does not make a service out of sync and never
 changes the exit code — what's deployed is what that word means. It is also
-best-effort. One API call covers the whole fleet, it is bounded by its own short
+best-effort. One read covers the whole fleet — one list of builds and one of
+triggers per Cloud Build location, all made at once — bounded by its own short
 timeout, and if Cloud Build is slow, unreachable or unauthenticated the cell
 reads `(build status unavailable)`, a note goes to stderr, and the rest of the
-output is exactly what it would have been. The default list makes no Cloud
+output is exactly what it would have been. When only some locations fail, only
+the services that build there (by their `<app>-build` trigger's location) read
+unavailable, and the note names the location. The default list makes no Cloud
 Build call at all. The project is `GCP_PROJECT`, defaulting to
-`ethans-services`.
+`ethans-services`; the locations are `CLOUD_BUILD_LOCATIONS`, defaulting to
+`global,us-central1`, the same variable and default bifrost uses but read from
+your shell, so set it yourself if the deployed value ever differs.
 
 ### `bif status --attention`
 
@@ -484,7 +496,9 @@ finding). Exit **1** when something qualified, which makes it usable from cron
 **If the Cloud Build read fails, it does not claim an all-clear.** Two of the
 four checks are unknowable without build data, so the run says on *stdout* that
 they were skipped, prints whatever the two cluster-only checks found, and exits
-**1**. `0` is reserved for "I checked all four and the fleet is clean", because
+**1**. The same goes when only some Cloud Build locations fail: services that
+build elsewhere are checked in full, the note names the missing location and
+the services that lost their build checks, and the run still exits **1**. `0` is reserved for "I checked all four and the fleet is clean", because
 that is the only state in which this command's silence means anything. This is a
 deliberate departure from the build column's best-effort degradation above,
 which is right for `status` — whose answer comes from the cluster — and wrong
@@ -493,8 +507,8 @@ here.
 `-a`, `-v`/`-vv` and `-q` are refused in any combination rather than resolved:
 each is a different answer to what stdout should be, and any winner silently
 takes something away — `-q`'s offline guarantee, or the mode that was asked for. `bif status
-<app> -a` is accepted and scoped to that one service; it costs the same single
-Cloud Build call, which answers for the whole fleet either way.
+<app> -a` is accepted and scoped to that one service; it costs the same one
+Cloud Build read, which answers for the whole fleet either way.
 
 `promote` writes one thing: a kustomize images override on the `<app>-prod`
 ArgoCD Application, which is what the retired `ib promote` always did. A staging

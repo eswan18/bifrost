@@ -1,6 +1,8 @@
 package config
 
 import (
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -91,6 +93,54 @@ func TestPreviewOAuthClientIDParsed(t *testing.T) {
 	}
 	if cfg.PreviewOAuthClientID != "preview-client-id" {
 		t.Errorf("PreviewOAuthClientID = %q, want preview-client-id", cfg.PreviewOAuthClientID)
+	}
+}
+
+// Unset, CLOUD_BUILD_LOCATIONS means global, where every 1st-gen trigger is,
+// plus us-central1, where 2nd-gen ones go.
+func TestCloudBuildLocationsDefault(t *testing.T) {
+	cfg, err := loadFromMap(minimalValidEnv())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := cfg.CloudBuildLocations; !slices.Equal(got, []string{"global", "us-central1"}) {
+		t.Errorf("CloudBuildLocations = %q, want [global us-central1]", got)
+	}
+}
+
+func TestCloudBuildLocationsParsed(t *testing.T) {
+	env := minimalValidEnv()
+	env["CLOUD_BUILD_LOCATIONS"] = "global"
+	cfg, err := loadFromMap(env)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := cfg.CloudBuildLocations; !slices.Equal(got, []string{"global"}) {
+		t.Errorf("CloudBuildLocations = %q, want [global]", got)
+	}
+}
+
+// A location bifrost could not use stops it at start-up, like any other bad
+// setting, rather than leaving a trigger that is silently never found.
+func TestCloudBuildLocationsInvalid(t *testing.T) {
+	env := minimalValidEnv()
+	env["CLOUD_BUILD_LOCATIONS"] = "global, US Central"
+	if _, err := loadFromMap(env); err == nil || !strings.Contains(err.Error(), "CLOUD_BUILD_LOCATIONS") {
+		t.Fatalf("err = %v, want one naming CLOUD_BUILD_LOCATIONS", err)
+	}
+}
+
+func TestLoadReadsCloudBuildLocationsEnv(t *testing.T) {
+	for k, v := range minimalValidEnv() {
+		t.Setenv(k, v)
+	}
+	t.Setenv("CLOUD_BUILD_LOCATIONS", "us-central1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.CloudBuildLocations; !slices.Equal(got, []string{"us-central1"}) {
+		t.Errorf("CloudBuildLocations = %q, want [us-central1]", got)
 	}
 }
 

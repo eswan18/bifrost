@@ -131,12 +131,40 @@ func execStdin(t *testing.T, cluster *fakeCluster, stdin string, args ...string)
 type fakeBuilds struct {
 	byRepo  map[string]gcb.BuildStatus
 	dialErr error // no credentials, no project, ...
-	listErr error // the API answered with an error
-	hang    bool  // never answer; wait for the context instead
+	// listErr is the API answering with an error. byRepo is returned with
+	// it, as the real client returns what the locations that answered said
+	// when another one failed (a gcb.LocationErrors).
+	listErr error
+	hang    bool // never answer; wait for the context instead
+	// triggers and triggersErr are what Triggers answers: where each
+	// service builds. triggersErr is, like listErr, returned alongside.
+	triggers    gcb.Triggers
+	triggersErr error
+	// locations is what Locations answers; nil means the default.
+	locations []string
 
-	mu    sync.Mutex
-	dials int
-	calls int
+	mu           sync.Mutex
+	dials        int
+	calls        int
+	triggerCalls int
+}
+
+func (f *fakeBuilds) Triggers(ctx context.Context) (gcb.Triggers, error) {
+	f.mu.Lock()
+	f.triggerCalls++
+	f.mu.Unlock()
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.triggers, f.triggersErr
+}
+
+func (f *fakeBuilds) Locations() []string {
+	if f.locations == nil {
+		return gcb.DefaultLocations()
+	}
+	return f.locations
 }
 
 func (f *fakeBuilds) dial(context.Context) (buildLister, error) {
@@ -157,10 +185,7 @@ func (f *fakeBuilds) LatestBuilds(ctx context.Context) (map[string]gcb.BuildStat
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	if f.listErr != nil {
-		return nil, f.listErr
-	}
-	return f.byRepo, nil
+	return f.byRepo, f.listErr
 }
 
 func (f *fakeBuilds) counts() (dials, calls int) {
@@ -1037,6 +1062,18 @@ func TestBuildColumnFailuresLeaveStatusIntact(t *testing.T) {
 			builds:  &fakeBuilds{hang: true},
 			wantErr: "context deadline exceeded",
 		},
+		{
+			// Every location failing is the whole read failing, whatever
+			// shape the error takes.
+			name: "every Cloud Build location fails",
+			builds: &fakeBuilds{
+				listErr: gcb.LocationErrors{
+					{Location: "global", Err: errors.New("403 caller lacks cloudbuild.builds.list")},
+					{Location: "us-central1", Err: errors.New("403 caller lacks cloudbuild.builds.list")},
+				},
+			},
+			wantErr: "cloud build location us-central1",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1088,6 +1125,218 @@ func TestBuildColumnFailuresLeaveStatusIntact(t *testing.T) {
 				t.Errorf("stderr = %q, want it to name %q", errOut, tc.wantErr)
 			}
 		})
+	}
+}
+
+// ---- one Cloud Build location missing ---------------------------------------
+
+// usCentralDown is what LatestBuilds and Triggers return when us-central1
+// could not be read and global could.
+var usCentralDown = gcb.LocationErrors{{Location: "us-central1", Err: errors.New("no answer within 5s")}}
+
+// globalTriggersExcept is a {svc}-build trigger in global for every registry
+// service but those named.
+func globalTriggersExcept(t *testing.T, except ...string) gcb.Triggers {
+	t.Helper()
+	reg, err := registry.Load()
+	if err != nil {
+		t.Fatalf("load registry: %v", err)
+	}
+	out := gcb.Triggers{}
+	for _, app := range reg.Names() {
+		if !slices.Contains(except, app) {
+			out[app+"-build"] = []gcb.Trigger{{ID: "g-" + app, Location: gcb.Global}}
+		}
+	}
+	return out
+}
+
+// TestBuildColumnKeepsTheLocationsThatAnswered: us-central1 is down — its
+// builds and its triggers alike — and haruspex has moved there. A service
+// whose trigger is in global, which answered, keeps its build cell. haruspex's
+// trigger cannot be seen, so where it builds is unknown, and its cell says so
+// rather than showing the old global build the partial answer still holds for
+// it from before it moved. stderr names the location; the verdicts and the
+// exit code are the cluster's, as ever.
+func TestBuildColumnKeepsTheLocationsThatAnswered(t *testing.T) {
+	now := time.Now()
+	builds := &fakeBuilds{
+		byRepo: map[string]gcb.BuildStatus{
+			"bifrost":  {Status: "SUCCESS", SHA: "abc1234", FinishTime: now.Add(-3 * time.Hour)},
+			"haruspex": {Status: "FAILURE", SHA: "0ld0000", FinishTime: now.Add(-72 * time.Hour)},
+		},
+		listErr:     usCentralDown,
+		triggers:    globalTriggersExcept(t, "haruspex"),
+		triggersErr: usCentralDown,
+	}
+	out, errOut, code := execBuilds(t, fleet(t), builds, "status", "-v")
+	if code != 0 {
+		t.Errorf("exit = %d, want 0: the fleet is in sync", code)
+	}
+	for app, want := range map[string]string{
+		"bifrost":  "✓ abc1234 succeeded 3h ago",
+		"identity": "(no recent build)",
+		"haruspex": "(build status unavailable)",
+	} {
+		cells := tableCells(t, out, app)
+		if len(cells) == 0 || cells[len(cells)-1] != want {
+			t.Errorf("%s row = %q, want its build cell %q", app, cells, want)
+		}
+	}
+	if !strings.Contains(errOut, "us-central1") {
+		t.Errorf("stderr = %q, want it to name us-central1", errOut)
+	}
+}
+
+// TestBuildColumnNoTriggerMeansGlobal: a service with no {svc}-build trigger
+// anywhere builds in global, as every service did before locations — but
+// only when every location's trigger list answered. With one missing, its
+// trigger may be in that one.
+func TestBuildColumnNoTriggerMeansGlobal(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		triggersErr error
+		want        string
+	}{
+		{"every trigger list answered", nil, "✓ abc1234 succeeded 3h ago"},
+		{"a trigger list is missing", usCentralDown, "(build status unavailable)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builds := &fakeBuilds{
+				byRepo:      map[string]gcb.BuildStatus{"identity": {Status: "SUCCESS", SHA: "abc1234", FinishTime: time.Now().Add(-3 * time.Hour)}},
+				listErr:     usCentralDown,
+				triggers:    globalTriggersExcept(t, "identity"),
+				triggersErr: tc.triggersErr,
+			}
+			out, _, _ := execBuilds(t, fleet(t), builds, "status", "-v")
+			if cells := tableCells(t, out, "identity"); len(cells) == 0 || cells[len(cells)-1] != tc.want {
+				t.Errorf("identity row = %q, want its build cell %q", cells, tc.want)
+			}
+		})
+	}
+}
+
+// A service whose trigger was found in the location that failed has an
+// unknown build, whatever the other locations hold for it.
+func TestBuildColumnTriggerInTheFailedLocation(t *testing.T) {
+	trig := globalTriggersExcept(t, "haruspex")
+	trig["haruspex-build"] = []gcb.Trigger{{ID: "r-haruspex", Location: "us-central1"}}
+	builds := &fakeBuilds{
+		byRepo:   map[string]gcb.BuildStatus{"haruspex": {Status: "SUCCESS", SHA: "0ld0000", FinishTime: time.Now()}},
+		listErr:  usCentralDown,
+		triggers: trig,
+	}
+	out, _, _ := execBuilds(t, fleet(t), builds, "status", "-v")
+	if cells := tableCells(t, out, "haruspex"); len(cells) == 0 || cells[len(cells)-1] != "(build status unavailable)" {
+		t.Errorf("haruspex row = %q, want its build unavailable", cells)
+	}
+}
+
+// TestAttentionMissingLocationIsNeverAnAllClear: a missing location's
+// services lose the two build checks, the rest are checked as usual, and the
+// run is not an all-clear — even scoped to a service that builds elsewhere,
+// since a build in the missing location could not be seen. Said on stdout.
+func TestAttentionMissingLocationIsNeverAnAllClear(t *testing.T) {
+	builds := func() *fakeBuilds {
+		return &fakeBuilds{
+			byRepo:      map[string]gcb.BuildStatus{"bifrost": {Status: "WORKING", SHA: "0ab11f2", StartTime: time.Now().Add(-3 * time.Minute)}},
+			listErr:     usCentralDown,
+			triggers:    globalTriggersExcept(t, "haruspex"),
+			triggersErr: usCentralDown,
+		}
+	}
+
+	out, _, code := execBuilds(t, fleet(t), builds(), "status", "--attention")
+	if code != 1 {
+		t.Errorf("exit = %d, want 1", code)
+	}
+	if strings.Contains(out, attentionAllClear) {
+		t.Errorf("stdout claims an all-clear with a location missing:\n%s", out)
+	}
+	// bifrost builds in global, which answered: its finding is still made.
+	if !strings.Contains(out, "bifrost  build 0ab11f2 is building (3m)") {
+		t.Errorf("stdout lost bifrost's finding from the location that answered:\n%s", out)
+	}
+	for _, want := range []string{"us-central1", "haruspex", "NOT an all-clear"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout does not say %q:\n%s", want, out)
+		}
+	}
+
+	out, _, code = execBuilds(t, fleet(t), &fakeBuilds{
+		listErr: usCentralDown, triggers: globalTriggersExcept(t), triggersErr: usCentralDown,
+	}, "status", "identity", "--attention")
+	if code != 1 || strings.Contains(out, attentionAllClear) || !strings.Contains(out, "NOT an all-clear") {
+		t.Errorf("scoped to identity, which builds in global: exit %d, stdout:\n%s\nwant exit 1 and no all-clear", code, out)
+	}
+}
+
+// TestBuildLookupListsTriggersOnce: knowing where each service builds costs
+// one trigger list per invocation (one call per location underneath), made
+// alongside the build read rather than after it.
+func TestBuildLookupListsTriggersOnce(t *testing.T) {
+	builds := &fakeBuilds{byRepo: map[string]gcb.BuildStatus{}}
+	if _, _, code := execBuilds(t, fleet(t), builds, "status", "-v"); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	builds.mu.Lock()
+	defer builds.mu.Unlock()
+	if builds.triggerCalls != 1 {
+		t.Errorf("Triggers called %d times, want 1", builds.triggerCalls)
+	}
+}
+
+// A CLOUD_BUILD_LOCATIONS without global is allowed, never silent.
+func TestNoGlobalLocationIsWarned(t *testing.T) {
+	builds := &fakeBuilds{byRepo: map[string]gcb.BuildStatus{}, locations: []string{"us-central1"}}
+	_, errOut, _ := execBuilds(t, fleet(t), builds, "status", "-v")
+	if !strings.Contains(errOut, "leaves out global") {
+		t.Errorf("stderr = %q, want a warning that global is not read", errOut)
+	}
+	builds = &fakeBuilds{byRepo: map[string]gcb.BuildStatus{}}
+	if _, errOut, _ := execBuilds(t, fleet(t), builds, "status", "-v"); errOut != "" {
+		t.Errorf("stderr = %q, want nothing with the default locations", errOut)
+	}
+}
+
+// TestBuildLocationsSetting: bif reads the Cloud Build locations from the
+// variable bifrost's own config reads, with the same default, so one setting
+// points both at the same places.
+func TestBuildLocationsSetting(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CLOUD_BUILD_LOCATIONS" {
+				return v
+			}
+			return ""
+		}
+	}
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"", []string{"global", "us-central1"}},
+		{"global", []string{"global"}},
+		{"global,us-central1,europe-west2", []string{"global", "us-central1", "europe-west2"}},
+	} {
+		got, err := buildLocations(env(tc.value))
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("buildLocations(%q) = (%q, %v), want %q", tc.value, got, err, tc.want)
+		}
+	}
+	if _, err := buildLocations(env("US Central")); err == nil {
+		t.Error("buildLocations accepted a value that is not a location")
+	}
+}
+
+// TestDialBuildsRefusesABadLocationsSetting: a value that does not parse fails
+// the dial — before any client, credential or network is touched — so the
+// build column reads unavailable and stderr names the setting, the same
+// degradation as any other dial failure.
+func TestDialBuildsRefusesABadLocationsSetting(t *testing.T) {
+	t.Setenv("CLOUD_BUILD_LOCATIONS", "US Central")
+	if _, err := dialBuilds(context.Background()); err == nil || !strings.Contains(err.Error(), "CLOUD_BUILD_LOCATIONS") {
+		t.Errorf("dialBuilds err = %v, want one naming CLOUD_BUILD_LOCATIONS", err)
 	}
 }
 
@@ -1360,6 +1609,10 @@ func TestAttentionBuildFailureIsNeverAnAllClear(t *testing.T) {
 	}{
 		{"no credentials", &fakeBuilds{dialErr: errors.New("could not find default credentials")}, "could not find default credentials"},
 		{"the API returns an error", &fakeBuilds{listErr: errors.New("403 caller lacks cloudbuild.builds.list")}, "cloudbuild.builds.list"},
+		{"every Cloud Build location fails", &fakeBuilds{listErr: gcb.LocationErrors{
+			{Location: "global", Err: errors.New("403")},
+			{Location: "us-central1", Err: errors.New("403")},
+		}}, "cloud build location us-central1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

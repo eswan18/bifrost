@@ -370,10 +370,11 @@ func (f *fakeNeon) setBranchRoles(branchID string, roles ...string) {
 // ---- fakeGCB --------------------------------------------------------------
 
 // fakeGCB is an in-package hand-fake for gcb.Client. RunTrigger's returned
-// build ID always equals the triggerID it was given, which keys statuses:
-// each GetBuild call for a build pops the next status in its configured
-// sequence (the last entry repeats once exhausted); an unconfigured build
-// succeeds immediately with a synthesized SHA.
+// build ID always equals the ID of the trigger it was given, and its location
+// the trigger's location; the ID keys statuses: each GetBuild call for a
+// build pops the next status in its configured sequence (the last entry
+// repeats once exhausted); an unconfigured build succeeds immediately with a
+// synthesized SHA. Every map below is keyed by trigger (or build) ID.
 type fakeGCB struct {
 	mu        sync.Mutex
 	runErr    map[string]error
@@ -408,16 +409,33 @@ type fakeGCB struct {
 	// re-run over a healthy preview builds nothing and applies the same images
 	// whether or not the lookup happened, so no other assertion can see it.
 	findCalls map[string]int
+
+	// runs, gets and finds record what each call was given, location
+	// included: the witness that a regional service's trigger is run, and
+	// its build followed and looked up, in that service's own location.
+	runs  []fakeRun
+	gets  []gcb.BuildRef
+	finds []gcb.Trigger
+}
+
+// fakeRun is one RunTrigger call.
+type fakeRun struct {
+	trigger gcb.Trigger
+	branch  string
 }
 
 func (f *fakeGCB) LatestBuilds(context.Context) (map[string]gcb.BuildStatus, error) { return nil, nil }
 
-func (f *fakeGCB) FindSuccessfulBuild(_ context.Context, triggerID, commit string) (string, bool, error) {
+func (f *fakeGCB) Triggers(context.Context) (gcb.Triggers, error) { return nil, nil }
+
+func (f *fakeGCB) FindSuccessfulBuild(_ context.Context, trigger gcb.Trigger, commit string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.findCalls == nil {
 		f.findCalls = map[string]int{}
 	}
+	f.finds = append(f.finds, trigger)
+	triggerID := trigger.ID
 	f.findCalls[triggerID]++
 	if err, ok := f.findErr[triggerID]; ok {
 		return "", false, err
@@ -437,17 +455,19 @@ func (f *fakeGCB) findCallsFor(triggerID string) int {
 	return f.findCalls[triggerID]
 }
 
-func (f *fakeGCB) RunTrigger(_ context.Context, triggerID, _ string) (string, error) {
+func (f *fakeGCB) RunTrigger(_ context.Context, trigger gcb.Trigger, branch string) (gcb.BuildRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.runCalls == nil {
 		f.runCalls = map[string]int{}
 	}
-	f.runCalls[triggerID]++
-	if err, ok := f.runErr[triggerID]; ok {
-		return "", err
+	f.runs = append(f.runs, fakeRun{trigger: trigger, branch: branch})
+	f.runCalls[trigger.ID]++
+	if err, ok := f.runErr[trigger.ID]; ok {
+		return gcb.BuildRef{}, err
 	}
-	return triggerID, nil
+	// The build's ID is the trigger's, and it runs in the trigger's location.
+	return gcb.BuildRef(trigger), nil
 }
 
 // runCallsFor reads a trigger's RunTrigger count under the fake's lock —
@@ -458,7 +478,8 @@ func (f *fakeGCB) runCallsFor(triggerID string) int {
 	return f.runCalls[triggerID]
 }
 
-func (f *fakeGCB) GetBuild(_ context.Context, buildID string) (gcb.BuildStatus, error) {
+func (f *fakeGCB) GetBuild(_ context.Context, build gcb.BuildRef) (gcb.BuildStatus, error) {
+	buildID := build.ID
 	f.mu.Lock()
 	hook := f.onGetBuild
 	f.mu.Unlock()
@@ -468,6 +489,7 @@ func (f *fakeGCB) GetBuild(_ context.Context, buildID string) (gcb.BuildStatus, 
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.gets = append(f.gets, build)
 	if err, ok := f.getErr[buildID]; ok {
 		return gcb.BuildStatus{}, err
 	}
@@ -964,9 +986,9 @@ func newTwoMemberDeps(t *testing.T) *testDeps {
 		Builds:   gc,
 		Registry: testRegistry(t),
 		Fleet:    testFleet(t),
-		TriggerIDs: map[string]string{
-			"footstrike-api-preview-build":       "trig-api",
-			"footstrike-dashboard-preview-build": "trig-dash",
+		Triggers: map[string]gcb.Trigger{
+			"footstrike-api-preview-build":       {ID: "trig-api", Location: gcb.Global},
+			"footstrike-dashboard-preview-build": {ID: "trig-dash", Location: gcb.Global},
 		},
 	}
 	return &testDeps{orch: o, kube: kc, github: gh, neon: nc, gcb: gc}
@@ -1662,6 +1684,57 @@ func TestUpBuildFailureNamesTheFailingMember(t *testing.T) {
 	}
 }
 
+// TestUpBuildsARegionalMemberInItsOwnLocation: services move from 1st-gen,
+// global triggers to 2nd-gen, regional ones one at a time, so one preview can
+// hold both. Each member's earlier build is looked for, its trigger run for
+// the preview's branch, and its build followed in its OWN trigger's location —
+// footstrike-api's in global, footstrike-dashboard's in us-central1 — and the
+// regional member's image is deployed exactly as the global one's is.
+func TestUpBuildsARegionalMemberInItsOwnLocation(t *testing.T) {
+	d := newTwoMemberDeps(t)
+	api := gcb.Trigger{ID: "trig-api", Location: gcb.Global}
+	dash := gcb.Trigger{ID: "trig-dash", Location: "us-central1"}
+	d.orch.Triggers["footstrike-dashboard-preview-build"] = dash
+
+	if err := d.orch.Up(context.Background(), "hae-cadence", UpOptions{}); err != nil {
+		t.Fatalf("Up failed: %v", err)
+	}
+
+	d.gcb.mu.Lock()
+	finds, runs, gets := slices.Clone(d.gcb.finds), slices.Clone(d.gcb.runs), slices.Clone(d.gcb.gets)
+	d.gcb.mu.Unlock()
+
+	// A first-ever create has nothing recorded, so each member is looked up
+	// once, in members order.
+	if want := []gcb.Trigger{api, dash}; !slices.Equal(finds, want) {
+		t.Errorf("FindSuccessfulBuild got %v, want %v", finds, want)
+	}
+	if want := []fakeRun{{api, "hae-cadence"}, {dash, "hae-cadence"}}; !slices.Equal(runs, want) {
+		t.Errorf("RunTrigger got %+v, want %+v: each trigger in its location, for the preview's branch", runs, want)
+	}
+	// The polls run concurrently, so only their locations are asserted: every
+	// poll of a build goes to the location its trigger ran it in.
+	where := map[string]string{"trig-api": gcb.Global, "trig-dash": "us-central1"}
+	polled := map[string]bool{}
+	for _, g := range gets {
+		polled[g.ID] = true
+		if g.Location != where[g.ID] {
+			t.Errorf("GetBuild(%s) in %q, want %q", g.ID, g.Location, where[g.ID])
+		}
+	}
+	if !polled["trig-api"] || !polled["trig-dash"] {
+		t.Errorf("polled %v, want both builds followed", polled)
+	}
+
+	images := d.kube.appliedImages("preview-hae-cadence")
+	if want := previewImage("footstrike-dashboard", "trig-dash-sha"); images["footstrike-dashboard"] != want {
+		t.Errorf("footstrike-dashboard deployed %q, want %q, the tag its regional build reported", images["footstrike-dashboard"], want)
+	}
+	if got := d.kube.annotations("preview-hae-cadence")["bifrost/phase"]; got != "ready" {
+		t.Errorf("bifrost/phase = %q, want ready", got)
+	}
+}
+
 // TestBuiltImagesAnnotationRoundTrips pins the format/parse pair directly,
 // including the drops: every malformed entry has to land on "nothing recorded
 // for this member", which buildMembers reads as "must build". The failure
@@ -1826,14 +1899,14 @@ func newIdentityMemberDeps(t *testing.T) *testDeps {
 	gc := &fakeGCB{}
 	kc := newFakeKube()
 	o := &Orchestrator{
-		Cfg:        &config.Config{PreviewOAuthClientID: "preview-client-id"},
-		Kube:       kc,
-		GitHub:     gh,
-		Neon:       nc,
-		Builds:     gc,
-		Registry:   testRegistry(t),
-		Fleet:      testFleet(t),
-		TriggerIDs: map[string]string{"identity-preview-build": "trig-identity"},
+		Cfg:      &config.Config{PreviewOAuthClientID: "preview-client-id"},
+		Kube:     kc,
+		GitHub:   gh,
+		Neon:     nc,
+		Builds:   gc,
+		Registry: testRegistry(t),
+		Fleet:    testFleet(t),
+		Triggers: map[string]gcb.Trigger{"identity-preview-build": {ID: "trig-identity", Location: gcb.Global}},
 	}
 	return &testDeps{orch: o, kube: kc, github: gh, neon: nc, gcb: gc}
 }
