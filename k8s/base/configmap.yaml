@@ -11,5 +11,6 @@ data:
   GCP_PROJECT: "ethans-services"
   # Where bifrost looks for build triggers and builds: global for 1st-gen
   # triggers, us-central1 for 2nd-gen ones. This is the default, written out
-  # so adding a location is an edit here. See docs/adding-a-service.md.
+  # so adding a location is an edit here; `bif` reads the same variable from
+  # its user's shell, so change it there too. See docs/adding-a-service.md.
   CLOUD_BUILD_LOCATIONS: "global,us-central1"

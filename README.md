@@ -396,15 +396,17 @@ the build's duration and log link:
 The build cell (`◌` in flight, `✓` succeeded, `✗` failed) is **information,
 never a verdict**: a failed build does not make a service out of sync and never
 changes the exit code — what's deployed is what that word means. It is also
-best-effort. One read covers the whole fleet — one list call per Cloud Build
-location, made concurrently — bounded by its own short timeout, and if Cloud
-Build is slow, unreachable or unauthenticated in any of those locations the
-cell reads `(build status unavailable)`, a note naming the location goes to
-stderr, and the rest of the output is exactly what it would have been. The
-default list makes no Cloud Build call at all. The project is `GCP_PROJECT`,
-defaulting to `ethans-services`; the locations are `CLOUD_BUILD_LOCATIONS`,
-defaulting to `global,us-central1`, the same variable and default bifrost
-uses.
+best-effort. One read covers the whole fleet — one list of builds and one of
+triggers per Cloud Build location, all made at once — bounded by its own short
+timeout, and if Cloud Build is slow, unreachable or unauthenticated the cell
+reads `(build status unavailable)`, a note goes to stderr, and the rest of the
+output is exactly what it would have been. When only some locations fail, only
+the services that build there (by their `<app>-build` trigger's location) read
+unavailable, and the note names the location. The default list makes no Cloud
+Build call at all. The project is `GCP_PROJECT`, defaulting to
+`ethans-services`; the locations are `CLOUD_BUILD_LOCATIONS`, defaulting to
+`global,us-central1`, the same variable and default bifrost uses but read from
+your shell, so set it yourself if the deployed value ever differs.
 
 ### `bif status --attention`
 
@@ -494,7 +496,9 @@ finding). Exit **1** when something qualified, which makes it usable from cron
 **If the Cloud Build read fails, it does not claim an all-clear.** Two of the
 four checks are unknowable without build data, so the run says on *stdout* that
 they were skipped, prints whatever the two cluster-only checks found, and exits
-**1**. `0` is reserved for "I checked all four and the fleet is clean", because
+**1**. The same goes when only some Cloud Build locations fail: services that
+build elsewhere are checked in full, the note names the missing location and
+the services that lost their build checks, and the run still exits **1**. `0` is reserved for "I checked all four and the fleet is clean", because
 that is the only state in which this command's silence means anything. This is a
 deliberate departure from the build column's best-effort degradation above,
 which is right for `status` — whose answer comes from the cluster — and wrong

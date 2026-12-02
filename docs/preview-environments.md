@@ -1207,7 +1207,10 @@ exactly the calls bifrost always made.
 
 If a name exists in both `global` and a region — a service partway through its
 move to 2nd-gen — the regional trigger is used and bifrost logs one line at
-start-up naming both. The order for moving a service, which never leaves it
+start-up naming both. If a location cannot be listed at start-up (it errors,
+or gives no answer within its 5 seconds), bifrost starts anyway and logs it,
+and previews of the services whose triggers are there fail with "no preview
+build trigger configured" until bifrost restarts. The order for moving a service, which never leaves it
 without a working trigger, and the rest of the rules (a location that cannot
 be listed, when bifrost notices a change) are in "Build triggers: 1st-gen and
 2nd-gen" in [`docs/adding-a-service.md`](adding-a-service.md).
