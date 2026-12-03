@@ -237,3 +237,53 @@ identity:
     migrate: ["/app/auth-service", "migrate"]
     env:
       JWT_ISSUER: "{{ url self }}"
+
+# No repo: or owner: -- the repo is eswan18/gray, the service's own name under
+# the default owner. gray's Cloud Build triggers (gray-build and
+# gray-preview-build) are 2nd-gen, in us-central1, which bifrost finds through
+# CLOUD_BUILD_LOCATIONS (default global,us-central1); nothing here says so.
+gray:
+  urls:
+    staging: https://staging.graytasks.com
+    prod: https://app.graytasks.com
+  preview:
+    neon:
+      project: delicate-lake-93475504
+      database: neondb
+      # The app must connect as gray_app: at start-up gray's server runs its
+      # schema safety check as the role it serves with, and refuses to start
+      # as one that can bypass row-level security or create roles, as
+      # neondb_owner can.
+      role: gray_app
+      # gray_app owns nothing and can create nothing, while gray's migrations
+      # create roles, schemas, tables and SECURITY DEFINER functions, and
+      # `gray-server migrate` refuses to run as a role without BYPASSRLS. So
+      # migrations run as the project owner, whose connection string gray's
+      # own migrate Jobs use too -- the same split as identity's and
+      # haruspex's above.
+      migrateRole: neondb_owner
+      # gray's staging branch, named `staging`. Checked by endpoint, as the
+      # entries above require: gray's staging database addresses use the
+      # endpoint whose host begins ep-muddy-bonus-bd4dtejx, which is this
+      # branch's; production's begins ep-dawn-dew-bd0b4nos.
+      parent: staging
+    # Absolute, like identity's: the image is distroless, with no shell and no
+    # /app on PATH. The same command gray's own migrate Job runs. It must run:
+    # gray's server refuses to start unless the database is at exactly the
+    # newest migration its own build carries, so without it every preview of
+    # a branch with a new migration would crash-loop.
+    migrate: ["/app/gray-server", "migrate"]
+    env:
+      # Needed: it is the base of gray's OAuth redirect and the origin its
+      # cross-site check expects, so with staging's value a preview's sign-in
+      # sends the browser back to staging.
+      APP_BASE_URL: "{{ url self }}"
+      # A preview that includes identity uses that identity; one that does
+      # not keeps the staging values gray's staging ConfigMap already sets.
+      IDP_BASE_URL: "{{ internalUrl identity }}"
+      IDP_PUBLIC_URL: "{{ url identity }}"
+    # Everything else is staging's, from gray's k8s/staging/configmap-env.yaml:
+    # IDP_AUDIENCE, API_RESOURCE_URL, CLI_CLIENT_ID, ALLOWED_USER_IDS,
+    # DATABASE_MAX_CONNS and ENV. Never add DATABASE_URL_FILE: a preview's
+    # database URL arrives as DATABASE_URL, from its Secret, and
+    # `gray-server migrate` refuses to run with both set.
