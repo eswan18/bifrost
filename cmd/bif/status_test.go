@@ -700,7 +700,8 @@ func TestDetailShowsThePods(t *testing.T) {
 // TestServiceNamesComeFromTheRegistry pins the registry as the source of the
 // fleet list — the thing that retires ib.py's hand-maintained SERVICES. The
 // literal is ib.py's list as captured, with asset-manager since renamed
-// sensibility (Oct 2026); if the registry gains a service, this
+// sensibility (Oct 2026), plus gray, onboarded after ib.py was retired
+// (Dec 2026); if the registry gains a service, this
 // fails and the port has a decision to make rather than a silent drift.
 func TestServiceNamesComeFromTheRegistry(t *testing.T) {
 	reg, err := registry.Load()
@@ -709,7 +710,7 @@ func TestServiceNamesComeFromTheRegistry(t *testing.T) {
 	}
 	ibPySERVICES := []string{
 		"bifrost", "comms", "footstrike-api",
-		"footstrike-dashboard", "haruspex", "identity", "sensibility",
+		"footstrike-dashboard", "gray", "haruspex", "identity", "sensibility",
 	}
 	if got := reg.Names(); !slices.Equal(got, ibPySERVICES) {
 		t.Errorf("registry.Names() = %v, ib.py SERVICES = %v", got, ibPySERVICES)
@@ -754,7 +755,7 @@ func TestUnknownServiceRejectedBeforeConnecting(t *testing.T) {
 	if connected {
 		t.Error("connected to the cluster before validating the service name")
 	}
-	want := "Unknown service: bifrsot\nKnown services: bifrost, comms, footstrike-api, footstrike-dashboard, haruspex, identity, sensibility\n"
+	want := "Unknown service: bifrsot\nKnown services: bifrost, comms, footstrike-api, footstrike-dashboard, gray, haruspex, identity, sensibility\n"
 	if stdout.String() != want {
 		t.Errorf("stdout = %q, want %q", stdout.String(), want)
 	}

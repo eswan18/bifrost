@@ -14,7 +14,7 @@ func TestLoad(t *testing.T) {
 
 	wantNames := []string{
 		"bifrost", "comms", "footstrike-api",
-		"footstrike-dashboard", "haruspex", "identity", "sensibility",
+		"footstrike-dashboard", "gray", "haruspex", "identity", "sensibility",
 	}
 	if got := reg.Names(); !reflect.DeepEqual(got, wantNames) {
 		t.Errorf("Names() = %v, want %v", got, wantNames)
@@ -22,7 +22,7 @@ func TestLoad(t *testing.T) {
 
 	// Sorted. The previewable subset is not the whole fleet, so this list is
 	// deliberately spelled out rather than derived from wantNames.
-	wantPreviewNames := []string{"footstrike-api", "footstrike-dashboard", "haruspex", "identity"}
+	wantPreviewNames := []string{"footstrike-api", "footstrike-dashboard", "gray", "haruspex", "identity"}
 	if got := reg.PreviewNames(); !reflect.DeepEqual(got, wantPreviewNames) {
 		t.Errorf("PreviewNames() = %v, want %v", got, wantPreviewNames)
 	}
@@ -295,6 +295,69 @@ func TestLoad(t *testing.T) {
 		// in registry.yaml for why identity's image needs it and
 		// footstrike-api's doesn't.
 		wantMigrate := []string{"/app/auth-service", "migrate"}
+		if !reflect.DeepEqual(svc.Preview.Migrate, wantMigrate) {
+			t.Errorf("Preview.Migrate = %v, want %v", svc.Preview.Migrate, wantMigrate)
+		}
+	})
+
+	t.Run("gray: urls and preview (neon + migrate + env)", func(t *testing.T) {
+		svc, ok := reg["gray"]
+		if !ok {
+			t.Fatal("gray missing from registry")
+		}
+		// eswan18/gray: the service's own name under the default owner.
+		if got := reg.RepoFor("gray"); got != "gray" {
+			t.Errorf("RepoFor = %q, want gray", got)
+		}
+		if got := reg.OwnerFor("gray", "eswan18"); got != "eswan18" {
+			t.Errorf("OwnerFor = %q, want eswan18", got)
+		}
+		wantURLs := URLs{Staging: "https://staging.graytasks.com", Prod: "https://app.graytasks.com"}
+		if svc.URLs != wantURLs {
+			t.Errorf("URLs = %+v, want %+v", svc.URLs, wantURLs)
+		}
+		if svc.Preview == nil {
+			t.Fatal("Preview = nil, want non-nil")
+		}
+		if svc.Preview.Neon == nil {
+			t.Fatal("Preview.Neon = nil, want non-nil")
+		}
+		// `staging`, checked by endpoint (see registry.yaml). gray_app must
+		// stay the app's role: gray's server refuses to start as a role that
+		// bypasses row-level security, and neondb_owner does.
+		wantNeon := NeonRef{
+			Project:     "delicate-lake-93475504",
+			Database:    "neondb",
+			Role:        "gray_app",
+			MigrateRole: "neondb_owner",
+			Parent:      "staging",
+		}
+		if *svc.Preview.Neon != wantNeon {
+			t.Errorf("Preview.Neon = %+v, want %+v", *svc.Preview.Neon, wantNeon)
+		}
+		if svc.Preview.Neon.Role == svc.Preview.Neon.MigrateRole {
+			t.Errorf("Role and MigrateRole are both %q; the app must keep its lesser privileges in a preview", svc.Preview.Neon.Role)
+		}
+		// Every other key, including IDP_AUDIENCE and API_RESOURCE_URL, is
+		// staging's from gray's own staging ConfigMap; DATABASE_URL_FILE must
+		// never be set, because the Secret already gives DATABASE_URL and
+		// `gray-server migrate` refuses both.
+		wantEnv := map[string]string{
+			"APP_BASE_URL":   "{{ url self }}",
+			"IDP_BASE_URL":   "{{ internalUrl identity }}",
+			"IDP_PUBLIC_URL": "{{ url identity }}",
+		}
+		if !reflect.DeepEqual(svc.Preview.Env, wantEnv) {
+			t.Errorf("Preview.Env = %v, want %v", svc.Preview.Env, wantEnv)
+		}
+		if len(svc.Preview.Required) != 0 {
+			t.Errorf("Preview.Required = %v, want empty", svc.Preview.Required)
+		}
+		if got, want := svc.Preview.K8sBaseDir()+","+svc.Preview.K8sStagingDir(), "base,staging"; got != want {
+			t.Errorf("k8s dirs = %s, want the fleet's %s", got, want)
+		}
+		// Absolute: the image is distroless and has no /app on PATH.
+		wantMigrate := []string{"/app/gray-server", "migrate"}
 		if !reflect.DeepEqual(svc.Preview.Migrate, wantMigrate) {
 			t.Errorf("Preview.Migrate = %v, want %v", svc.Preview.Migrate, wantMigrate)
 		}
