@@ -81,13 +81,18 @@ func TestPagesRenderRichScenario(t *testing.T) {
 		"auth-service":   {Status: "WORKING", SHA: "e1f2a3b", StartTime: time.Now().Add(-2 * time.Minute), LogURL: "https://cb/2"},
 		"search-indexer": {Status: "FAILURE", SHA: "7d2c5f8", FinishTime: time.Now().Add(-30 * time.Minute), LogURL: "https://cb/3"},
 	}}}
+	h.Orch = newFakeOrchestration()
 	sess := &auth.Session{Email: "me@example.com", ID: "sid1", IssuedAt: time.Now()}
 
 	pages := map[string]func(*httptest.ResponseRecorder){
-		"overview": func(w *httptest.ResponseRecorder) { h.Overview(w, authed(t, "GET", "/", "", sess)) },
-		"apps":     func(w *httptest.ResponseRecorder) { h.Apps(w, authed(t, "GET", "/apps", "", sess)) },
-		"jobs":     func(w *httptest.ResponseRecorder) { h.Jobs(w, authed(t, "GET", "/jobs", "", sess)) },
-		"previews": func(w *httptest.ResponseRecorder) { h.Previews(w, authed(t, "GET", "/previews", "", sess)) },
+		"home":          func(w *httptest.ResponseRecorder) { h.Home(w, authed(t, "GET", "/", "", sess)) },
+		"home fragment": func(w *httptest.ResponseRecorder) { h.HomeFragment(w, authed(t, "GET", "/partial/home", "", sess)) },
+		"jobs":          func(w *httptest.ResponseRecorder) { h.Jobs(w, authed(t, "GET", "/jobs", "", sess)) },
+		"preview": func(w *httptest.ResponseRecorder) {
+			r := authed(t, "GET", "/previews/hae-cadence", "", sess)
+			r.SetPathValue("tag", "hae-cadence")
+			h.Preview(w, r)
+		},
 	}
 	for name, fn := range pages {
 		t.Run(name, func(t *testing.T) {
@@ -99,8 +104,15 @@ func TestPagesRenderRichScenario(t *testing.T) {
 			if strings.Contains(rec.Body.String(), "<no value>") {
 				t.Error("template rendered '<no value>' (a nil field reference)")
 			}
-			if name == "previews" && !strings.Contains(rec.Body.String(), "hae-cadence") {
-				t.Error("previews page did not render the preview's tag")
+			// A template that fails mid-render has already sent a 200 and
+			// the start of the page; the failure shows only in the body.
+			if strings.Contains(rec.Body.String(), "render error") {
+				t.Error("template failed mid-render")
+			}
+			if strings.HasPrefix(name, "home") || name == "preview" {
+				if !strings.Contains(rec.Body.String(), "hae-cadence") {
+					t.Error("page did not render the preview's tag")
+				}
 			}
 		})
 	}

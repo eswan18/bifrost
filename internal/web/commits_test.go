@@ -103,10 +103,10 @@ func driftHandlers(t *testing.T, fc *fakeCommits) (*Handlers, *fakeKube, *auth.S
 	return h, k, sess
 }
 
-func appsBody(t *testing.T, h *Handlers, sess *auth.Session) string {
+func homeBody(t *testing.T, h *Handlers, sess *auth.Session) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.Apps(rec, authed(t, "GET", "/apps", "", sess))
+	h.Home(rec, authed(t, "GET", "/", "", sess))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d", rec.Code)
 	}
@@ -129,7 +129,7 @@ func TestAttachChangesUnread(t *testing.T) {
 	if c == nil || c.Unavailable {
 		t.Fatalf("Changes = %+v", c)
 	}
-	if c.Note != "3 to promote" || c.UnreadNote != "1 unread" {
+	if c.Note != "3 changes" || c.UnreadNote != "1 unread" {
 		t.Errorf("note = %q / %q", c.Note, c.UnreadNote)
 	}
 	if c.UnreadHead != "1 change nobody has read" || c.Confirm != "Promote and mark 1 as read" {
@@ -153,9 +153,9 @@ func TestAttachChangesUnread(t *testing.T) {
 	if c.AllLabel != "All 3 commits" || c.Truncated != "" {
 		t.Errorf("all = %q, truncated = %q", c.AllLabel, c.Truncated)
 	}
-	// The overview's attention item carries the same note.
-	if a := f.Overview.Attention[0]; a.Note != "3 to promote" || a.Unread != "1 unread" {
-		t.Errorf("attention = %+v", a)
+	// The home row's note says the same, with the unread half standing out.
+	if got, want := f.Apps[0].Note, []notePart{{Text: "3 changes"}, {"1 unread", "c-amb"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("row note = %+v, want %+v", got, want)
 	}
 }
 
@@ -168,7 +168,7 @@ func TestAttachChangesNoneUnread(t *testing.T) {
 	if c.UnreadNote != "" || c.Confirm != "" || len(c.Unread) != 0 || len(c.UnreadPRs) != 0 {
 		t.Errorf("unread leaked into %+v", c)
 	}
-	if c.Note != "2 to promote" || c.Summary != "Nothing unread · 1 dependency bump and 1 by you" {
+	if c.Note != "2 changes" || c.Summary != "Nothing unread · 1 dependency bump and 1 by you" {
 		t.Errorf("note = %q, summary = %q", c.Note, c.Summary)
 	}
 }
@@ -201,7 +201,7 @@ func TestAttachChangesTruncated(t *testing.T) {
 	r.Total = 600
 	h, _, _ := driftHandlers(t, &fakeCommits{rng: r})
 	c := h.assembleFleet(context.Background()).Apps[0].Changes
-	if c == nil || c.Note != "600 to promote" || c.AllLabel != "3 of 600 commits" {
+	if c == nil || c.Note != "600 changes" || c.AllLabel != "3 of 600 commits" {
 		t.Fatalf("Changes = %+v", c)
 	}
 	if !strings.Contains(c.Truncated, "only 3 of the 600") {
@@ -267,7 +267,7 @@ func TestAttachChangesEmptyRange(t *testing.T) {
 	if c := h.assembleFleet(context.Background()).Apps[0].Changes; c != nil {
 		t.Fatalf("Changes = %+v, want nil for an empty range", c)
 	}
-	if body := appsBody(t, h, sess); strings.Contains(body, "to promote") || strings.Contains(body, `class="changes"`) {
+	if body := homeBody(t, h, sess); strings.Contains(body, "changes</span>") || strings.Contains(body, `class="changes"`) {
 		t.Error("an empty range rendered a note or a changes block")
 	}
 }
@@ -276,46 +276,39 @@ func TestAttachChangesEmptyRange(t *testing.T) {
 
 func TestRenderChangesUnread(t *testing.T) {
 	h, _, sess := driftHandlers(t, &fakeCommits{rng: unreadRange()})
-	body := appsBody(t, h, sess)
+	body := homeBody(t, h, sess)
 
 	for _, want := range []string{
-		// Card and row note, with the unread half marked up to stand out.
-		`<span class="promote-note">3 to promote · <span class="unread-count">1 unread</span></span>`,
+		// The row note, with the unread half marked up to stand out.
+		`<span class="note">3 changes · <span class="c-amb">1 unread</span></span>`,
 		// Dialog: heading, a whole-row link to the PR, title without "(#277)".
 		`1 change nobody has read`,
 		`<a class="change-row" href="https://github.com/eswan18/foo_repo/pull/277" target="_blank" rel="noopener">`,
-		`<span class="mono change-pr">#277</span>`,
+		`<span class="pr">#277</span>`,
 		`<span class="change-title">Implement issue #221</span>`,
-		`<span class="change-author">haruspex-factory[bot]</span>`,
+		`<span class="c-mut">· haruspex-factory[bot]</span>`,
 		`Also 1 dependency bump and 1 by you`,
 		`<summary>All 3 commits</summary>`,
 		`href="https://github.com/eswan18/foo_repo/pull/276"`,
 		`href="https://github.com/eswan18/foo_repo/commit/9f8e7d6"`,
-		`<span class="env-badge env-prod">unread</span>`,
-		`<span class="env-badge env-stg">bump</span>`,
+		`<span class="c-amb">· unread</span>`,
+		`<span class="c-faint">· bump</span>`,
 		// The form carries what was shown, and the button says what it does.
 		`<input type="hidden" name="unread_pr" value="277">`,
 		`Promote and mark 1 as read</button>`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("apps page missing %q", want)
+			t.Errorf("home page missing %q", want)
 		}
 	}
-	if n := strings.Count(body, "promote-note"); n != 2 {
-		t.Errorf("promote note rendered %d times, want 2 (desktop row and mobile card)", n)
+	if n := strings.Count(body, "3 changes"); n != 1 {
+		t.Errorf("promote note rendered %d times, want 1 (one responsive row)", n)
 	}
 	if strings.Contains(body, "Promote to prod</button>") {
 		t.Error("confirm button kept its plain label despite unread PRs")
 	}
 	if strings.Contains(body, "could not be read") {
 		t.Error("unavailable line rendered for a readable range")
-	}
-
-	// The overview's attention item says it too.
-	rec := httptest.NewRecorder()
-	h.Overview(rec, authed(t, "GET", "/", "", sess))
-	if ov := rec.Body.String(); !strings.Contains(ov, "· 3 to promote") || !strings.Contains(ov, `<span class="unread-count">1 unread</span>`) {
-		t.Error("overview attention item missing the promote note")
 	}
 }
 
@@ -326,9 +319,9 @@ func TestRenderChangesPlural(t *testing.T) {
 		{SHA: "1111111", Subject: "Implement issue #230 (#281)", PR: 281, Author: "haruspex-factory[bot]", Bot: true, Kind: commitlog.Unread},
 	}, r.Commits...)
 	h, _, sess := driftHandlers(t, &fakeCommits{rng: r})
-	body := appsBody(t, h, sess)
+	body := homeBody(t, h, sess)
 	for _, want := range []string{
-		"2 changes nobody has read", "Promote and mark 2 as read</button>", "· <span class=\"unread-count\">2 unread</span>",
+		"2 changes nobody has read", "Promote and mark 2 as read</button>", "4 changes · <span class=\"c-amb\">2 unread</span>",
 		`name="unread_pr" value="281"`, `name="unread_pr" value="277"`,
 	} {
 		if !strings.Contains(body, want) {
@@ -339,33 +332,33 @@ func TestRenderChangesPlural(t *testing.T) {
 
 func TestRenderChangesNoneUnread(t *testing.T) {
 	h, _, sess := driftHandlers(t, &fakeCommits{rng: readRange()})
-	body := appsBody(t, h, sess)
+	body := homeBody(t, h, sess)
 	for _, want := range []string{
-		`<span class="promote-note">2 to promote</span>`,
+		`<span class="note">2 changes</span>`,
 		`Nothing unread · 1 dependency bump and 1 by you`,
 		`<summary>All 2 commits</summary>`,
 		`Promote to prod</button>`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("apps page missing %q", want)
+			t.Errorf("home page missing %q", want)
 		}
 	}
-	for _, not := range []string{"unread-count", "nobody has read", "unread_pr", "mark 0", "change-row"} {
+	for _, not := range []string{"unread</span>", "nobody has read", "unread_pr", "mark 0", "change-row"} {
 		if strings.Contains(body, not) {
-			t.Errorf("apps page has %q with nothing unread", not)
+			t.Errorf("home page has %q with nothing unread", not)
 		}
 	}
 }
 
 func TestRenderChangesUnavailable(t *testing.T) {
 	h, _, sess := driftHandlers(t, &fakeCommits{err: errors.New("github compare returned 500")})
-	body := appsBody(t, h, sess)
+	body := homeBody(t, h, sess)
 	if n := strings.Count(body, "The changes could not be read from GitHub."); n != 1 {
 		t.Errorf("unavailable line rendered %d times, want exactly once (in the dialog)", n)
 	}
-	for _, not := range []string{"promote-note", "to promote", "all-commits", "unread_pr", "github compare returned"} {
+	for _, not := range []string{"changes</span>", "all-commits", "unread_pr", "github compare returned"} {
 		if strings.Contains(body, not) {
-			t.Errorf("apps page has %q after a failed lookup", not)
+			t.Errorf("home page has %q after a failed lookup", not)
 		}
 	}
 	if !strings.Contains(body, "Promote to prod</button>") {
@@ -377,10 +370,10 @@ func TestRenderChangesTruncated(t *testing.T) {
 	r := unreadRange()
 	r.Total = 600
 	h, _, sess := driftHandlers(t, &fakeCommits{rng: r})
-	body := appsBody(t, h, sess)
-	for _, want := range []string{"GitHub returned only 3 of the 600 commits", "<summary>3 of 600 commits</summary>", "600 to promote"} {
+	body := homeBody(t, h, sess)
+	for _, want := range []string{"GitHub returned only 3 of the 600 commits", "<summary>3 of 600 commits</summary>", "600 changes"} {
 		if !strings.Contains(body, want) {
-			t.Errorf("apps page missing %q", want)
+			t.Errorf("home page missing %q", want)
 		}
 	}
 }
@@ -389,10 +382,10 @@ func TestRenderChangesTruncated(t *testing.T) {
 // handler that never had the field.
 func TestRenderNilClientUnchanged(t *testing.T) {
 	h, _, sess := driftHandlers(t, nil)
-	body := appsBody(t, h, sess)
-	for _, not := range []string{"promote-note", "changes", "unread", "could not be read", "promote-confirm", "all-commits"} {
+	body := homeBody(t, h, sess)
+	for _, not := range []string{"changes</span>", `class="changes"`, "unread", "could not be read", "all-commits"} {
 		if strings.Contains(body, not) {
-			t.Errorf("apps page has %q with no commit client", not)
+			t.Errorf("home page has %q with no commit client", not)
 		}
 	}
 	if !strings.Contains(body, `class="js-mutate" data-service="foo"`) || !strings.Contains(body, "Promote to prod</button>") {
@@ -409,7 +402,7 @@ func TestRenderChangesEscapes(t *testing.T) {
 		{SHA: `"><script>`, Subject: "<script>alert(3)</script>", Author: "eswan18", Kind: commitlog.Yours},
 	}}
 	h, _, sess := driftHandlers(t, &fakeCommits{rng: r})
-	body := appsBody(t, h, sess)
+	body := homeBody(t, h, sess)
 
 	for _, bad := range []string{"<script>alert", "<img src=x", `"onmouseover="x`, `commit/"`} {
 		if strings.Contains(body, bad) {

@@ -108,7 +108,7 @@ func main() {
 	// instead of a bare 502 that Cloudflare would mask as "Bad Gateway".
 	renderError := func(w http.ResponseWriter, status int, message string) {
 		var buf bytes.Buffer
-		if err := rend.Render(&buf, "error", map[string]any{"Title": "Bifrost", "Theme": "light", "Message": message}); err != nil {
+		if err := rend.Render(&buf, "error", map[string]any{"Title": "Bifrost", "Message": message}); err != nil {
 			log.Printf("render error page failed: %v", err)
 			http.Error(w, message, status)
 			return
@@ -123,7 +123,7 @@ func main() {
 	// starting.
 	var builds gcb.Client
 	// triggers is each service's mainline trigger, keyed by service name, for
-	// the Apps tab. previewTriggers feeds the preview orchestrator: keyed by
+	// the home page. previewTriggers feeds the preview orchestrator: keyed by
 	// the FULL "{service}-preview-build" trigger name (matching
 	// preview.Orchestrator.Triggers' own lookup key), not the bare service
 	// name. Both are resolved from the same trigger list, just filtered
@@ -214,21 +214,19 @@ func main() {
 		w.Header().Set("Cache-Control", "no-cache")
 		staticFiles.ServeHTTP(w, r)
 	}))
-	// Tabs are real routes; each has a polling fragment endpoint that renders
-	// just the swappable tab body.
-	mux.Handle("GET /", requireAuth(http.HandlerFunc(webH.Overview)))
-	mux.Handle("GET /apps", requireAuth(http.HandlerFunc(webH.Apps)))
+	// Each page has a polling fragment endpoint that renders just its #live
+	// region. /apps and /previews were folded into the home page.
+	mux.Handle("GET /", requireAuth(http.HandlerFunc(webH.Home)))
+	mux.Handle("GET /apps", http.HandlerFunc(web.RedirectHome))
+	mux.Handle("GET /previews", http.HandlerFunc(web.RedirectHome))
 	mux.Handle("GET /jobs", requireAuth(http.HandlerFunc(webH.Jobs)))
-	mux.Handle("GET /previews", requireAuth(http.HandlerFunc(webH.Previews)))
 	// The per-preview detail page. Session auth (requireAuth), NOT the
 	// bearer-tolerant requirePreviewAuth the /api/previews endpoints use: this
 	// is a dashboard page reached by clicking a row, and the CLI has the JSON
 	// API for the same data.
 	mux.Handle("GET /previews/{tag}", requireAuth(http.HandlerFunc(webH.Preview)))
-	mux.Handle("GET /partial/overview", requireAuth(http.HandlerFunc(webH.OverviewFragment)))
-	mux.Handle("GET /partial/apps", requireAuth(http.HandlerFunc(webH.AppsFragment)))
+	mux.Handle("GET /partial/home", requireAuth(http.HandlerFunc(webH.HomeFragment)))
 	mux.Handle("GET /partial/jobs", requireAuth(http.HandlerFunc(webH.JobsFragment)))
-	mux.Handle("GET /partial/previews", requireAuth(http.HandlerFunc(webH.PreviewsFragment)))
 	mux.Handle("GET /partial/previews/{tag}", requireAuth(http.HandlerFunc(webH.PreviewFragment)))
 	mux.Handle("GET /services/{name}/status", requireAuth(http.HandlerFunc(webH.StatusJSON)))
 	mux.Handle("POST /services/{name}/promote", requireAuth(http.HandlerFunc(webH.Promote)))

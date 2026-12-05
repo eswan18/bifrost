@@ -1,0 +1,177 @@
+{{define "live"}}
+<div class="home"{{if .AnyActive}} data-active{{end}}>
+{{$csrf := .CSRF}}
+<section>
+  <div class="sec-head"><h2 class="sec-label">DEPLOYS</h2></div>
+  <div class="rows">
+  {{range .Apps}}
+  <details class="row{{if .Quiet}} quiet{{end}}" data-key="{{.Name}}">
+    <summary><div class="line">
+      <span class="name">{{.Name}}</span>
+      <span class="ver">{{if .Diverged}}<span class="old">{{template "short" .Prod}}</span><span class="arrow">→</span>{{end}}{{template "short" .Staging}}</span>
+      <span class="note">{{range $i, $p := .Note}}{{if $i}} · {{end}}{{if .Class}}<span class="{{.Class}}">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}</span>
+      <span class="act">{{if eq .Action "promote"}}<a href="#modal-promote-{{.Name}}" class="btn">Promote</a>{{else if eq .Action "rollback"}}<a href="#modal-rollback-{{.Name}}" class="btn danger">Roll back</a>{{end}}</span>
+    </div></summary>
+    <div class="more">
+      <dl class="kv">
+        <dt>STAGING</dt><dd>{{template "env" .Staging}}</dd>
+        <dt>PROD</dt><dd>{{template "env" .Prod}}</dd>
+        {{if .Build.URL}}<dt>BUILD</dt><dd><a href="{{.Build.URL}}" target="_blank" rel="noopener" class="{{.Build.Class}}{{if .Build.Bold}} b{{end}}">{{if .Build.Label}}{{with .Build.SHA}}{{.}} {{end}}{{.Build.Label}}{{else}}build history{{end}}</a></dd>
+        {{else if .Build.Label}}<dt>BUILD</dt><dd class="{{.Build.Class}}">{{.Build.Label}}</dd>{{end}}
+        {{if .HasJobs}}<dt>JOBS</dt><dd><a href="/jobs?app={{.Name}}" class="{{.JobsClass}}{{if .JobsBold}} b{{end}}">{{.JobsLabel}}</a></dd>{{end}}
+      </dl>
+      <div class="acts">
+        {{if ne .Action "rollback"}}<a href="#modal-rollback-{{.Name}}" class="btn ghost small">Roll back…</a>{{end}}
+        {{with .RepoURL}}<a href="{{.}}" target="_blank" rel="noopener" class="btn ghost small">Repo ↗</a>{{end}}
+      </div>
+    </div>
+  </details>
+  {{end}}
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <h2 class="sec-label">PREVIEWS</h2>
+    {{if not .Previews.Off}}<a href="#modal-preview-create" class="btn ghost small">New preview</a>{{end}}
+  </div>
+  {{if .Previews.Off}}<p class="empty">Previews are not configured on this bifrost.</p>
+  {{else}}
+  {{if .Previews.Failed}}<p class="empty c-red">Could not list previews.</p>
+  {{else}}
+  <div class="rows">
+  {{range .Previews.Records}}
+  <div class="row"><div class="line pv-line">
+    <a href="/previews/{{.Tag}}" class="name mono">{{.Tag}}</a>
+    <span class="note">{{template "pv-status" .}}{{if and (eq .Phase "ready") (ne .Health "healthy")}} · <span class="{{if eq .Health "crashlooping"}}c-red{{else}}c-amb{{end}}">{{.Health}}</span>{{end}}{{if not .CreatedAt.IsZero}} · <span title="{{abstime .CreatedAt}}">{{reltime .CreatedAt}}</span>{{end}}{{with expiry .ExpiresAt}} · {{.}}{{end}}{{if .AutoUpdate}} · auto-updates{{end}}</span>
+    <span class="pv-links">{{range $app, $url := .URLs}}<a href="{{$url}}" target="_blank" rel="noopener">{{$app}} ↗</a>{{end}}</span>
+    <span class="act">{{if .Teardownable}}<a href="#modal-preview-down-{{.Tag}}" class="btn ghost small">Tear down</a>{{end}}</span>
+  </div></div>
+  {{else}}
+  <p class="empty">No preview environments.</p>
+  {{end}}
+  </div>
+  {{end}}
+  {{template "preview-create" .}}
+  {{range .Previews.Records}}{{if .Teardownable}}{{template "preview-down" dict "Rec" . "CSRF" $csrf}}{{end}}{{end}}
+  {{end}}
+</section>
+
+<footer class="foot">
+  <a href="/jobs" class="quiet-link">Jobs{{with .FailedJobs}} · <span class="c-red">{{.}} failed</span>{{end}} →</a>
+  {{if .Session}}<form method="POST" action="/auth/logout"><button type="submit" class="link-btn">Sign out</button></form>{{end}}
+</footer>
+
+{{range .Apps}}
+{{if .ShowPromote}}
+<div id="modal-promote-{{.Name}}" class="modal" role="dialog" aria-modal="true" aria-label="Promote {{.Name}}">
+  <a href="#close" class="modal-backdrop" aria-label="Close" tabindex="-1"></a>
+  <div class="panel" tabindex="-1">
+    <h2>Promote {{.Name}}</h2>
+    <div class="diff"><span class="c-mut">{{.PromoteFrom}}</span> <span class="c-faint">→</span> {{.PromoteTo}}</div>
+    {{with .Changes}}{{template "promote-changes" .}}{{end}}
+    <form method="POST" action="/services/{{.Name}}/promote" class="js-mutate" data-service="{{.Name}}" data-env="prod" data-newtag="{{.PromoteTo}}">
+      <input type="hidden" name="csrf" value="{{$csrf}}">
+      <input type="hidden" name="expected_sha" value="{{.PromoteTo}}">
+      {{with .Changes}}{{range .UnreadPRs}}<input type="hidden" name="unread_pr" value="{{.}}">{{end}}{{end}}
+      <div class="btns"><a href="#close" class="btn ghost">Cancel</a><button type="submit" class="btn">{{if and .Changes .Changes.Confirm}}{{.Changes.Confirm}}{{else}}Promote to prod{{end}}</button></div>
+    </form>
+  </div>
+</div>
+{{end}}
+<div id="modal-rollback-{{.Name}}" class="modal" role="dialog" aria-modal="true" aria-label="Roll back {{.Name}}">
+  <a href="#close" class="modal-backdrop" aria-label="Close" tabindex="-1"></a>
+  <div class="panel" tabindex="-1">
+    <h2>Roll back {{.Name}}</h2>
+    <p class="sub">Each environment reverts to its previous image.</p>
+    {{template "rollback-env" dict "App" .Name "EnvKey" "prod" "Env" .Prod "CSRF" $csrf}}
+    {{template "rollback-env" dict "App" .Name "EnvKey" "staging" "Env" .Staging "CSRF" $csrf}}
+    <div class="btns"><a href="#close" class="btn ghost">Cancel</a></div>
+  </div>
+</div>
+{{end}}
+</div>
+{{end}}
+
+{{define "env"}}{{template "tag" .}} · <span class="{{.LabelClass}}{{if .Bold}} b{{end}}"{{with .Detail}} title="{{.}}"{{end}}>{{.Label}}</span>{{if and .PrevSHA (or (eq .Status "crash") .Stuck)}} · previous {{.PrevSHA}}{{end}}{{with .AppURL}} · <a href="{{.}}" target="_blank" rel="noopener" aria-label="open {{$.Env}} app">open ↗</a>{{end}}{{end}}
+
+{{/* promote-changes is what a promotion would ship, unread PRs first. Every
+     title and login is text from GitHub and is only ever auto-escaped; every
+     URL was built server-side from owner, repo and number. */}}
+{{define "promote-changes"}}
+<div class="changes">
+  {{if .Unavailable}}<p class="sub">The changes could not be read from GitHub.</p>
+  {{else}}
+  {{if .Unread}}
+  <p class="changes-head c-amb">{{.UnreadHead}}</p>
+  <ul class="list">
+    {{range .Unread}}<li><a class="change-row" href="{{.URL}}" target="_blank" rel="noopener"><span class="pr">#{{.PR}}</span><span><span class="change-title">{{.Title}}</span>{{with .Author}} <span class="c-mut">· {{.}}</span>{{end}}</span></a></li>{{end}}
+  </ul>
+  {{end}}
+  {{with .Summary}}<p class="sub">{{.}}</p>{{end}}
+  {{with .Truncated}}<p class="sub c-amb">{{.}}</p>{{end}}
+  <details class="all-commits">
+    <summary>{{.AllLabel}}</summary>
+    <ul class="list">
+      {{range .Commits}}<li>{{if .URL}}<a class="commit-row" href="{{.URL}}" target="_blank" rel="noopener">{{else}}<span class="commit-row">{{end}}<span class="pr">{{.SHA}}</span><span>{{if .PR}}<span class="c-mut">#{{.PR}}</span> {{end}}{{.Title}}{{with .Mark}} <span class="{{if eq . "unread"}}c-amb{{else}}c-faint{{end}}">· {{.}}</span>{{end}}</span>{{if .URL}}</a>{{else}}</span>{{end}}</li>{{end}}
+    </ul>
+  </details>
+  {{end}}
+</div>
+{{end}}
+
+{{/* rollback-env is one environment's revert. With no previous image known
+     the button is disabled. The staging one always carries the image-updater
+     caveat. */}}
+{{define "rollback-env"}}
+<div class="rb">
+  <div class="sec-label">{{if eq .EnvKey "prod"}}PROD{{else}}STAGING{{end}}</div>
+  {{if .Env.PrevImage}}
+  <div class="diff"><span class="c-mut">{{.Env.Tag}}</span> <span class="c-faint">→</span> {{.Env.PrevSHA}}</div>
+  <p class="sub">currently {{.Env.Label}}{{if eq .EnvKey "staging"}} · staging is pinned by image-updater — a rollback will be re-pinned to the newest build within minutes{{end}}</p>
+  <form method="POST" action="/services/{{.App}}/rollback" class="js-mutate" data-service="{{.App}}" data-env="{{.EnvKey}}" data-newtag="{{.Env.PrevSHA}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="env" value="{{.EnvKey}}">
+    <input type="hidden" name="to_sha" value="{{.Env.PrevSHA}}">
+    <input type="hidden" name="expected_current_sha" value="{{.Env.SHA}}">
+    <button type="submit" class="btn danger small">Roll back {{.EnvKey}}</button>
+  </form>
+  {{else}}
+  <div class="diff">{{or .Env.Tag "—"}}</div>
+  <p class="sub">no previous image known{{if eq .EnvKey "staging"}} · staging is pinned by image-updater — a rollback will be re-pinned to the newest build within minutes{{end}}</p>
+  <button type="button" class="btn danger small" disabled>Roll back {{.EnvKey}}</button>
+  {{end}}
+</div>
+{{end}}
+
+{{/* The preview dialogs post JSON with an X-CSRF-Token header (base.html's
+     script), so the token rides on the button as data-csrf rather than as a
+     hidden "csrf" input. They live inside #live, which is safe because the
+     refresh pauses while any dialog is open. */}}
+{{define "preview-create"}}
+<div id="modal-preview-create" class="modal" role="dialog" aria-modal="true" aria-label="New preview">
+  <a href="#close" class="modal-backdrop" aria-label="Close" tabindex="-1"></a>
+  <div class="panel" tabindex="-1">
+    <h2>New preview</h2>
+    <form action="/api/previews" method="POST" class="js-preview-create">
+      <label class="field">Branch<input type="text" name="branch" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="my-branch"></label>
+      <label class="field">Expires after (optional)<input type="text" name="ttl" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="8h"></label>
+      <label class="check"><input type="checkbox" name="autoUpdate"> Redeploy when the branch moves</label>
+      <p class="sub c-red js-preview-error" role="alert"></p>
+      <div class="btns"><a href="#close" class="btn ghost">Cancel</a><button type="submit" class="btn" data-csrf="{{.CSRF}}">Create preview</button></div>
+    </form>
+  </div>
+</div>
+{{end}}
+
+{{define "preview-down"}}
+<div id="modal-preview-down-{{.Rec.Tag}}" class="modal" role="dialog" aria-modal="true" aria-label="Tear down {{.Rec.Tag}}">
+  <a href="#close" class="modal-backdrop" aria-label="Close" tabindex="-1"></a>
+  <div class="panel" tabindex="-1">
+    <h2>Tear down {{.Rec.Tag}}</h2>
+    <p class="sub">Built from {{or .Rec.Branch "an unrecorded branch"}}. Its namespace, database branches and URLs are deleted. This cannot be undone.</p>
+    <p class="sub c-red js-preview-error" role="alert"></p>
+    <div class="btns"><a href="#close" class="btn ghost">Cancel</a><button type="button" class="btn danger js-preview-down" data-tag="{{.Rec.Tag}}" data-csrf="{{.CSRF}}">Tear down</button></div>
+  </div>
+</div>
+{{end}}

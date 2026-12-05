@@ -633,27 +633,27 @@ func TestStatusJSONUnknownService(t *testing.T) {
 	}
 }
 
-// --- apps page ---------------------------------------------------------------
+// --- home page ---------------------------------------------------------------
 
-func TestOverview404sNonRootPaths(t *testing.T) {
+func TestHome404sNonRootPaths(t *testing.T) {
 	h, sess := newTestHandlers(t, &fakeKube{})
 	req := authed(t, "GET", "/favicon.ico", "", sess)
 	rec := httptest.NewRecorder()
-	h.Overview(rec, req)
+	h.Home(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("code = %d, want 404", rec.Code)
 	}
 }
 
-func TestAppsPageRendersPromoteModal(t *testing.T) {
+func TestHomeRendersPromoteModal(t *testing.T) {
 	k := &fakeKube{imgs: map[string][]string{
 		"foo-staging": {"reg/foo:abc1234"},
 		"foo-prod":    {"reg/foo:def5678"},
 	}}
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
@@ -671,18 +671,18 @@ func TestAppsPageRendersPromoteModal(t *testing.T) {
 	if !strings.Contains(body, `name="expected_sha" value="abc1234"`) {
 		t.Error("expected_sha missing from promote form")
 	}
-	// Drift → primary "Promote ↗" trigger in the row.
-	if !strings.Contains(body, `href="#modal-promote-foo"`) {
+	// Drift → the row's single action is Promote.
+	if !strings.Contains(body, `<a href="#modal-promote-foo" class="btn">Promote</a>`) {
 		t.Error("Promote trigger missing from row")
 	}
 }
 
-func TestAppsPageRendersRollbackModal(t *testing.T) {
+func TestHomeRendersRollbackModal(t *testing.T) {
 	k := rollbackKube()
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 
 	body := rec.Body.String()
 	if !strings.Contains(body, `id="modal-rollback-foo"`) {
@@ -703,7 +703,7 @@ func TestAppsPageRendersRollbackModal(t *testing.T) {
 	}
 }
 
-func TestAppsRollbackDisabledWhenNoPrevious(t *testing.T) {
+func TestHomeRollbackDisabledWhenNoPrevious(t *testing.T) {
 	// In sync, single revision → no previous image anywhere.
 	k := &fakeKube{
 		pods: map[string][]kube.PodInfo{
@@ -716,19 +716,19 @@ func TestAppsRollbackDisabledWhenNoPrevious(t *testing.T) {
 		},
 	}
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 	body := rec.Body.String()
 	if !strings.Contains(body, "no previous image known") {
 		t.Error("expected 'no previous image known' when history holds one revision")
 	}
-	if !strings.Contains(body, "disabled") {
+	if !strings.Contains(body, `<button type="button" class="btn danger small" disabled>Roll back prod</button>`) {
 		t.Error("expected a disabled rollback button")
 	}
 }
 
-func TestAppsRendersHealthAndCommitLinks(t *testing.T) {
+func TestHomeRendersHealthAndCommitLinks(t *testing.T) {
 	k := &fakeKube{
 		imgs: map[string][]string{"foo-prod": {"reg/foo:def5678"}},
 		pods: map[string][]kube.PodInfo{
@@ -742,9 +742,9 @@ func TestAppsRendersHealthAndCommitLinks(t *testing.T) {
 		},
 	}
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 
 	body := rec.Body.String()
 	if !strings.Contains(body, `href="https://github.com/eswan18/foo_repo/commit/abc1234"`) {
@@ -756,16 +756,16 @@ func TestAppsRendersHealthAndCommitLinks(t *testing.T) {
 	}
 }
 
-func TestAppsRendersOpenLinks(t *testing.T) {
+func TestHomeRendersOpenLinks(t *testing.T) {
 	k := &fakeKube{imgs: map[string][]string{
 		"foo-staging": {"reg/foo:abc1234"},
 		"foo-prod":    {"reg/foo:abc1234"},
 	}}
 	h, sess := newTestHandlers(t, k)
 	h.Registry = registry.Registry{"foo": {URLs: registry.URLs{Prod: "https://foo.example.com"}}}
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 
 	body := rec.Body.String()
 	if !strings.Contains(body, `href="https://foo.example.com"`) || !strings.Contains(body, `aria-label="open prod app"`) {
@@ -776,7 +776,7 @@ func TestAppsRendersOpenLinks(t *testing.T) {
 	}
 }
 
-func TestAppsRendersRepoAndBuildLinks(t *testing.T) {
+func TestHomeRendersRepoAndBuildLinks(t *testing.T) {
 	k := &fakeKube{imgs: map[string][]string{
 		"foo-staging": {"reg/foo:abc1234"},
 		"foo-prod":    {"reg/foo:abc1234"},
@@ -787,24 +787,24 @@ func TestAppsRendersRepoAndBuildLinks(t *testing.T) {
 	h.Builds = &fakeBuilds{builds: map[string]gcb.BuildStatus{
 		"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/1", FinishTime: time.Now()},
 	}}
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 
 	body := rec.Body.String()
 	if !strings.Contains(body, `href="https://github.com/eswan18/foo_repo"`) {
 		t.Error("app name should link to the GitHub repo using the override name")
 	}
-	// Design always shows the last build; SUCCESS renders a ✓.
-	if !strings.Contains(body, "✓ ") {
-		t.Error("successful build badge (✓) missing")
+	// The expanded row always shows the last build.
+	if !strings.Contains(body, "abc1234 succeeded") {
+		t.Error("successful build line missing")
 	}
 	if !strings.Contains(body, `href="https://console.example/build/1"`) {
 		t.Error("build should link to its Cloud Build log")
 	}
 }
 
-func TestAppsBuildLinksToPipelineWithoutTrackedBuild(t *testing.T) {
+func TestHomeBuildLinksToPipelineWithoutTrackedBuild(t *testing.T) {
 	// No h.Builds → no tracked build (Build.Label is empty), but the pipeline
 	// history URL is still derivable from the project + trigger ID, so the BUILD
 	// cell must render a link there rather than an inert em dash.
@@ -815,9 +815,9 @@ func TestAppsBuildLinksToPipelineWithoutTrackedBuild(t *testing.T) {
 	h, sess := newTestHandlers(t, k)
 	h.Cfg.GCPProject = "ethans-services"
 	h.Triggers = map[string]gcb.Trigger{"foo": {ID: "trig-123", Location: gcb.Global}}
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
@@ -845,34 +845,34 @@ func mixedFleetHandlers(t *testing.T, builds *fakeBuilds) (*Handlers, *auth.Sess
 	return h, sess
 }
 
-func renderApps(t *testing.T, h *Handlers, sess *auth.Session) string {
+func renderHome(t *testing.T, h *Handlers, sess *auth.Session) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.Apps(rec, authed(t, "GET", "/apps", "", sess))
+	h.Home(rec, authed(t, "GET", "/", "", sess))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
 	return rec.Body.String()
 }
 
-// TestAppsBuildCellsForAMixedFleet: a regional service's build shows like any
+// TestHomeBuildCellsForAMixedFleet: a regional service's build shows like any
 // other, linked to the log URL Cloud Build gave it (which names its region),
 // and a regional service with no tracked build links to its pipeline history
 // in its own region rather than in global.
-func TestAppsBuildCellsForAMixedFleet(t *testing.T) {
+func TestHomeBuildCellsForAMixedFleet(t *testing.T) {
 	h, sess := mixedFleetHandlers(t, &fakeBuilds{builds: map[string]gcb.BuildStatus{
 		"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/foo-1", FinishTime: time.Now()},
 		"gray":     {Status: "SUCCESS", SHA: "def5678", LogURL: "https://console.example/build;region=us-central1/gray-1", FinishTime: time.Now()},
 	}})
-	body := renderApps(t, h, sess)
+	body := renderHome(t, h, sess)
 	for _, want := range []string{`href="https://console.example/build/foo-1"`, `href="https://console.example/build;region=us-central1/gray-1"`} {
 		if !strings.Contains(body, want) {
-			t.Errorf("apps page is missing %s", want)
+			t.Errorf("home page is missing %s", want)
 		}
 	}
 
 	h.Builds = &fakeBuilds{builds: map[string]gcb.BuildStatus{}}
-	body = renderApps(t, h, sess)
+	body = renderHome(t, h, sess)
 	if want := "cloud-build/builds;region=us-central1?project=ethans-services"; !strings.Contains(body, want) {
 		t.Errorf("gray's untracked build cell should link to its pipeline in us-central1 (%s)", want)
 	}
@@ -881,12 +881,12 @@ func TestAppsBuildCellsForAMixedFleet(t *testing.T) {
 	}
 }
 
-// TestAppsBuildCellsWhenALocationFails: us-central1 could not be read, global
+// TestHomeBuildCellsWhenALocationFails: us-central1 could not be read, global
 // could. foo, whose trigger is global, keeps its build. gray, whose trigger is
 // in us-central1, shows no build — not the stale global build the partial
 // answer still holds for it from before it moved — and links to its pipeline
 // instead, exactly as a Cloud Build outage always looked.
-func TestAppsBuildCellsWhenALocationFails(t *testing.T) {
+func TestHomeBuildCellsWhenALocationFails(t *testing.T) {
 	h, sess := mixedFleetHandlers(t, &fakeBuilds{
 		builds: map[string]gcb.BuildStatus{
 			"foo_repo": {Status: "SUCCESS", SHA: "abc1234", LogURL: "https://console.example/build/foo-1", FinishTime: time.Now()},
@@ -894,7 +894,7 @@ func TestAppsBuildCellsWhenALocationFails(t *testing.T) {
 		},
 		err: gcb.LocationErrors{{Location: "us-central1", Err: errors.New("403 caller lacks cloudbuild.builds.list")}},
 	})
-	body := renderApps(t, h, sess)
+	body := renderHome(t, h, sess)
 	if !strings.Contains(body, `href="https://console.example/build/foo-1"`) {
 		t.Error("foo's build is missing: its location answered")
 	}
@@ -951,7 +951,7 @@ func TestBuildFor(t *testing.T) {
 
 // --- fragments ---------------------------------------------------------------
 
-func TestAppsFragment(t *testing.T) {
+func TestHomeFragment(t *testing.T) {
 	k := &fakeKube{imgs: map[string][]string{
 		"foo-staging": {"reg/foo:abc1234"},
 		"foo-prod":    {"reg/foo:def5678"},
@@ -960,9 +960,9 @@ func TestAppsFragment(t *testing.T) {
 	h.Builds = &fakeBuilds{builds: map[string]gcb.BuildStatus{
 		"foo_repo": {Status: "WORKING", SHA: "abc1234", StartTime: time.Now().Add(-2 * time.Minute), LogURL: "https://console.example/build/1"},
 	}}
-	req := authed(t, "GET", "/partial/apps", "", sess)
+	req := authed(t, "GET", "/partial/home", "", sess)
 	rec := httptest.NewRecorder()
-	h.AppsFragment(rec, req)
+	h.HomeFragment(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d", rec.Code)
@@ -971,27 +971,27 @@ func TestAppsFragment(t *testing.T) {
 	if !strings.Contains(body, `data-key="foo"`) {
 		t.Error("app row missing from fragment")
 	}
-	if !strings.Contains(body, `href="#modal-promote-foo"`) {
-		t.Error("promote trigger missing from fragment")
+	if !strings.Contains(body, `href="#modal-promote-foo"`) || !strings.Contains(body, `id="modal-promote-foo"`) {
+		t.Error("promote trigger or its dialog missing from fragment")
 	}
 	// Live build state renders in the fragment.
-	if !strings.Contains(body, "◌ running") {
-		t.Error("in-progress build badge missing from fragment")
+	if !strings.Contains(body, "abc1234 running 2m") {
+		t.Error("in-progress build missing from fragment")
 	}
-	// No page chrome.
-	if strings.Contains(body, "<!DOCTYPE") || strings.Contains(body, "Sign out") {
+	// No page chrome: the response is swapped into #live verbatim.
+	if strings.Contains(body, "<!DOCTYPE") || strings.Contains(body, `id="live"`) || strings.Contains(body, `class="brand"`) {
 		t.Error("fragment should not include full-page chrome")
 	}
 }
 
-func TestAppsFragmentMarksActive(t *testing.T) {
+func TestHomeFragmentMarksActive(t *testing.T) {
 	render := func(t *testing.T, k *fakeKube, builds gcb.Client) string {
 		t.Helper()
 		h, sess := newTestHandlers(t, k)
 		h.Builds = builds
-		req := authed(t, "GET", "/partial/apps", "", sess)
+		req := authed(t, "GET", "/partial/home", "", sess)
 		rec := httptest.NewRecorder()
-		h.AppsFragment(rec, req)
+		h.HomeFragment(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("code = %d", rec.Code)
 		}
@@ -1019,7 +1019,7 @@ func TestAppsFragmentMarksActive(t *testing.T) {
 	})
 }
 
-func TestAppsSurvivesArgoListFailure(t *testing.T) {
+func TestHomeSurvivesArgoListFailure(t *testing.T) {
 	k := &fakeKube{
 		imgs: map[string][]string{
 			"foo-staging": {"reg/foo:abc1234"},
@@ -1028,9 +1028,9 @@ func TestAppsSurvivesArgoListFailure(t *testing.T) {
 		argoErr: errors.New("argocd api down"),
 	}
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
@@ -1039,77 +1039,19 @@ func TestAppsSurvivesArgoListFailure(t *testing.T) {
 	}
 }
 
-func TestAppsSurvivesPodListFailure(t *testing.T) {
+func TestHomeSurvivesPodListFailure(t *testing.T) {
 	// A namespace whose pod list errors degrades that env to unknown, not 500.
 	k := &fakeKube{imgs: map[string][]string{"foo-prod": {"reg/foo:abc1234"}}}
 	// staging has no fixtures at all → empty images → unknown.
 	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/apps", "", sess)
+	req := authed(t, "GET", "/", "", sess)
 	rec := httptest.NewRecorder()
-	h.Apps(rec, req)
+	h.Home(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("code = %d, want 200", rec.Code)
 	}
 	if !strings.Contains(rec.Body.String(), "unknown") {
 		t.Error("an env with no readable pods should render as unknown")
-	}
-}
-
-// --- overview ----------------------------------------------------------------
-
-func TestOverviewAttentionAndFleetOnCrash(t *testing.T) {
-	k := &fakeKube{pods: map[string][]kube.PodInfo{
-		"foo-staging": {{Name: "s", Phase: "Running", Containers: []kube.ContainerInfo{{Image: "reg/foo:abc1234", Ready: true}}}},
-		"foo-prod": {{Name: "p", Phase: "Running", Containers: []kube.ContainerInfo{
-			{Image: "reg/foo:def5678", Ready: false, WaitingReason: "CrashLoopBackOff", RestartCount: 7},
-		}}},
-	}}
-	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/", "", sess)
-	rec := httptest.NewRecorder()
-	h.Overview(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code = %d, want 200", rec.Code)
-	}
-	body := rec.Body.String()
-	for _, want := range []string{"ATTENTION · 1", "crashlooping in prod", "7 restarts", "Roll back", `href="#modal-rollback-foo"`} {
-		if !strings.Contains(body, want) {
-			t.Errorf("overview missing %q", want)
-		}
-	}
-	// Fleet: one crashed, and the tab issue badge lit.
-	if !strings.Contains(body, "Crashed") {
-		t.Error("fleet Crashed row missing")
-	}
-}
-
-func TestOverviewAllClear(t *testing.T) {
-	k := &fakeKube{imgs: map[string][]string{
-		"foo-staging": {"reg/foo:abc1234"},
-		"foo-prod":    {"reg/foo:abc1234"},
-	}}
-	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/", "", sess)
-	rec := httptest.NewRecorder()
-	h.Overview(rec, req)
-	if !strings.Contains(rec.Body.String(), "All clear") {
-		t.Error("in-sync fleet with no issues should show the all-clear state")
-	}
-}
-
-func TestOverviewDriftAttention(t *testing.T) {
-	k := &fakeKube{imgs: map[string][]string{
-		"foo-staging": {"reg/foo:abc1234"},
-		"foo-prod":    {"reg/foo:def5678"},
-	}}
-	h, sess := newTestHandlers(t, k)
-	req := authed(t, "GET", "/", "", sess)
-	rec := httptest.NewRecorder()
-	h.Overview(rec, req)
-	body := rec.Body.String()
-	if !strings.Contains(body, "ready to promote") || !strings.Contains(body, `href="#modal-promote-foo"`) {
-		t.Error("drift should surface a Promote attention item")
 	}
 }
 
@@ -1177,7 +1119,6 @@ func TestBuildJobsPageFilter(t *testing.T) {
 			{App: "foo", Name: "b", State: "failed"},
 			{App: "bar", Name: "c", State: "running"},
 		},
-		JobCount: 3,
 	}
 
 	filtered := buildJobsPage(f, "foo")
@@ -1250,7 +1191,9 @@ func TestRepoURL(t *testing.T) {
 func TestBackTo(t *testing.T) {
 	cases := map[string]string{
 		"":                               "/",
-		"https://x.example/apps":         "/apps",
+		"https://x.example/apps":         "/",
+		"https://x.example/":             "/",
+		"https://x.example/jobs":         "/jobs",
 		"https://x.example/jobs?app=foo": "/jobs?app=foo",
 		"https://x.example/evil":         "/",
 	}

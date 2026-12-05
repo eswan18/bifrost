@@ -27,7 +27,7 @@ import (
 // the answer), the staging URL, the prod URL, and comms' two empty URLs
 // (it's a background worker with no ingress). assembleFleet is the seam, not
 // the narrower appView-only construction path, because it's what every page
-// handler (Overview, Apps, Jobs) actually calls — the tightest seam that is
+// handler (Home, Jobs) actually calls — the tightest seam that is
 // still exactly what ships, with no test-only shortcut between the golden
 // and production behavior.
 //
@@ -157,17 +157,15 @@ func wantGoldenFleetApps() []appView {
 			Prod:         env("prod", prodURL),
 			Overall:      "sync",
 			PromoteState: "in_sync",
-			Badge:        "IN SYNC",
-			BadgeClass:   "c-grn",
 			Build:        buildView{State: "none"},
 			JobsLabel:    "0 jobs",
 			JobsClass:    "c-mut",
 
-			ShowRollbackGhost: true,
-			SyncText:          "in sync",
-
 			PromoteFrom: "abc1234",
-			PromoteNote: "prod is healthy · staging is healthy",
+
+			Note:  []notePart{{Text: "in sync"}},
+			Group: groupQuiet,
+			Quiet: true,
 		}
 	}
 

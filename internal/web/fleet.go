@@ -15,18 +15,11 @@ import (
 )
 
 // fleet is the fully-derived view of every service, assembled once per request
-// and shared by the overview, apps, and jobs pages (they all need the tab
-// counts, and the modals need per-app promote/rollback data on any page).
+// and shared by the home and jobs pages.
 type fleet struct {
-	Apps     []appView
-	Jobs     []jobView // every job, flattened across apps and environments
-	Overview overviewData
-
-	// Tab-header counts.
-	AppCount  int // number of services
-	AppIssues int // crashed + drifted, the red badge on the Apps tab
-	JobCount  int // total jobs
-	JobIssues int // failed jobs, the red badge on the Jobs tab
+	Apps       []appView // registry order; the home page sorts its own copy (sortRows)
+	Jobs       []jobView // every job, flattened across apps and environments
+	FailedJobs int       // jobs whose latest run failed, for the home footer
 }
 
 // envView is one environment (staging or prod) of one service.
@@ -59,7 +52,7 @@ type envView struct {
 // buildView is a service's most recent CI build.
 type buildView struct {
 	State string // "ok" | "failed" | "building" | "none"
-	Label string // "✓ today 09:58" | "✗ today 09:14" | "◌ running 2m"
+	Label string // "succeeded 2h ago" | "failed 5m ago" | "running 2m" | "queued"
 	Class string
 	Bold  bool
 	URL   string
@@ -100,29 +93,31 @@ type appView struct {
 
 	Overall      string // "crash" | "deploying" | "drift" | "sync" | "unknown"
 	PromoteState promote.State
-	Badge        string // CRASHLOOP | DRIFT | DEPLOYING | IN SYNC | UNKNOWN
-	BadgeClass   string
 
 	Build buildView
 
 	Jobs      []jobView
 	HasJobs   bool
-	JobsLabel string // "3 jobs"
+	JobsLabel string // "3 jobs" | "3 jobs, 1 failed"
 	JobsClass string
 	JobsBold  bool
 
-	// Action affordances (design: drift→Promote, crash→Roll back,
-	// deploying→locked, sync→in sync + ghost ↺).
-	NewProdTag          string
-	ShowPromote         bool
-	ShowRollbackPrimary bool
-	ShowRollbackGhost   bool
-	SyncText            string
+	NewProdTag  string
+	ShowPromote bool
 
-	// Modal copy.
+	// Promote modal copy.
 	PromoteFrom string
 	PromoteTo   string
-	PromoteNote string
+
+	// The home-page row (deriveRow): one note, at most one action, and the
+	// group it sorts in. Quiet marks an in-sync, healthy row.
+	Note   []notePart
+	Action string // "promote" | "rollback" | ""
+	Group  int
+	Quiet  bool
+	// Diverged: staging and prod run different commits, so the row shows
+	// "prod → staging" rather than one version.
+	Diverged bool
 
 	// Changes is what promoting would ship and which of it nobody has read
 	// (commits.go). nil whenever there is nothing to say — no commit client,
@@ -172,39 +167,6 @@ func (f *fleet) anyActive() bool {
 		}
 	}
 	return false
-}
-
-type attentionItem struct {
-	Class  string // "c-red" | "c-amb"
-	Title  string
-	Sub    string
-	Action string // "Roll back" | "View" | "Promote"
-	Href   string // "#modal-…" for a modal, "/jobs?app=…" for View
-	// Note and Unread extend a promote item with what it would ship:
-	// "21 to promote" (quiet) and "1 unread" (stands out). Both "" otherwise.
-	Note   string
-	Unread string
-}
-
-type overviewJob struct {
-	Name     string
-	EnvLabel string
-	EnvClass string
-	Meta     string
-}
-
-type overviewData struct {
-	Attention []attentionItem
-	AttnHead  string
-	AttnCount int
-
-	Sync, Drift, Deploying, Crash int
-
-	JobsTotal, JobsFailed, JobsRunning int
-
-	Running  []overviewJob
-	Failed   []overviewJob
-	NextRuns []overviewJob
 }
 
 // envRaw is the raw cluster reads for one namespace, grouped out of the
@@ -296,11 +258,16 @@ func (h *Handlers) assembleFleet(ctx context.Context) *fleet {
 
 	h.attachChanges(ctx, apps)
 
-	f := &fleet{Apps: apps, AppCount: len(apps)}
-	for _, a := range apps {
-		f.Jobs = append(f.Jobs, a.Jobs...)
+	f := &fleet{Apps: apps}
+	for i := range apps {
+		apps[i].deriveRow()
+		f.Jobs = append(f.Jobs, apps[i].Jobs...)
 	}
-	f.deriveOverview(now)
+	for _, j := range f.Jobs {
+		if j.State == "failed" {
+			f.FailedJobs++
+		}
+	}
 	return f
 }
 
@@ -387,31 +354,17 @@ func (h *Handlers) assembleApp(svc string, now time.Time, argo map[string]kube.A
 		PromoteState: ps.State,
 		NewProdTag:   ps.NewProdTag,
 	}
-	a.Badge, a.BadgeClass = badgeFor(overall)
-
-	// Actions.
-	switch overall {
-	case "drift":
-		a.ShowPromote = true
-	case "crash":
-		a.ShowRollbackPrimary = true
-	case "deploying":
-		a.SyncText = "locked"
-	case "sync":
-		a.SyncText = "in sync"
-		a.ShowRollbackGhost = true
-	}
+	a.ShowPromote = overall == "drift"
 
 	// Promote modal copy (aligned with the promote endpoint's tags).
 	a.PromoteFrom = ps.ProdTag
 	a.PromoteTo = ps.NewProdTag
-	a.PromoteNote = "prod is " + prod.Label + " · staging is " + staging.Label
 
 	// Build. When no build is tracked (no LogURL), fall back to the pipeline
 	// history so the BUILD cell still links somewhere useful. A tracked
 	// build's link is Cloud Build's own LogURL, which already names the
 	// build's region.
-	a.Build = buildViewFor(build, now, loc)
+	a.Build = buildViewFor(build, now)
 	if a.Build.URL == "" {
 		a.Build.URL = buildPipelineURL(h.Cfg.GCPProject, h.Triggers[svc])
 	}
@@ -593,21 +546,6 @@ func deriveOverall(s, p envView, ps promote.Status) string {
 	}
 }
 
-func badgeFor(overall string) (label, class string) {
-	switch overall {
-	case "crash":
-		return "CRASHLOOP", "c-red"
-	case "drift":
-		return "DRIFT", "c-amb"
-	case "deploying":
-		return "DEPLOYING", "c-blu"
-	case "sync":
-		return "IN SYNC", "c-grn"
-	default:
-		return "UNKNOWN", "c-faint"
-	}
-}
-
 func statusClass(status string) string {
 	switch status {
 	case "crash":
@@ -621,7 +559,7 @@ func statusClass(status string) string {
 	}
 }
 
-func buildViewFor(b gcb.BuildStatus, now time.Time, loc *time.Location) buildView {
+func buildViewFor(b gcb.BuildStatus, now time.Time) buildView {
 	bv := buildView{State: "none", SHA: b.SHA, URL: b.LogURL}
 	switch {
 	case b.Status == "":
@@ -631,19 +569,19 @@ func buildViewFor(b gcb.BuildStatus, now time.Time, loc *time.Location) buildVie
 		bv.Class = "c-blu"
 		bv.Bold = true
 		if b.StartTime.IsZero() {
-			bv.Label = "◌ queued"
+			bv.Label = "queued"
 		} else {
-			bv.Label = "◌ running " + runningFor(now.Sub(b.StartTime))
+			bv.Label = "running " + runningFor(now.Sub(b.StartTime))
 		}
 	case b.Failed():
 		bv.State = "failed"
 		bv.Class = "c-red"
 		bv.Bold = true
-		bv.Label = "✗ " + dayRelative(b.FinishTime, now, loc)
+		bv.Label = strings.TrimSpace("failed " + relativeTime(b.FinishTime, now))
 	case b.Status == "SUCCESS":
 		bv.State = "ok"
 		bv.Class = "c-mut"
-		bv.Label = "✓ " + dayRelative(b.FinishTime, now, loc)
+		bv.Label = strings.TrimSpace("succeeded " + relativeTime(b.FinishTime, now))
 	}
 	return bv
 }
@@ -850,11 +788,20 @@ func jobsSummary(jobs []jobView) (label, class string, bold bool) {
 			best = r
 		}
 	}
+	count := func(state string) int {
+		n := 0
+		for _, j := range jobs {
+			if j.State == state {
+				n++
+			}
+		}
+		return n
+	}
 	switch best {
 	case 0: // failed
-		return label, "c-red", true
+		return fmt.Sprintf("%s, %d failed", label, count("failed")), "c-red", true
 	case 1: // running
-		return label, "c-blu", true
+		return fmt.Sprintf("%s, %d running", label, count("running")), "c-blu", true
 	default:
 		return label, "c-mut", false
 	}
@@ -922,139 +869,4 @@ func crashRestarts(pods []kube.PodInfo) int32 {
 		}
 	}
 	return max
-}
-
-// --- overview derivation ------------------------------------------------------
-
-func (f *fleet) deriveOverview(now time.Time) {
-	o := &f.Overview
-	for _, a := range f.Apps {
-		switch a.Overall {
-		case "sync":
-			o.Sync++
-		case "drift":
-			o.Drift++
-		case "deploying":
-			o.Deploying++
-		case "crash":
-			o.Crash++
-		}
-
-		// Attention: crash, then failed jobs, then drift (design ordering).
-		if a.Overall == "crash" {
-			env, ev := "prod", a.Prod
-			if a.Prod.Status != "crash" {
-				env, ev = "staging", a.Staging
-			}
-			o.Attention = append(o.Attention, attentionItem{
-				Class:  "c-red",
-				Title:  a.Name + " is crashlooping in " + env,
-				Sub:    fmt.Sprintf("— %d restarts · %s", ev.Restarts, ev.Tag),
-				Action: "Roll back",
-				Href:   "#modal-rollback-" + a.Name,
-			})
-		}
-		for _, j := range a.Jobs {
-			if j.State != "failed" {
-				continue
-			}
-			o.Attention = append(o.Attention, attentionItem{
-				Class:  "c-red",
-				Title:  j.Name + " failed at " + stripToday(j.LastRunLabel),
-				Sub:    "— " + a.Name + " " + j.EnvLabel + " · " + orDash(j.Detail),
-				Action: "View",
-				Href:   "/jobs?app=" + a.Name,
-			})
-		}
-		if a.Overall == "drift" {
-			item := attentionItem{
-				Class:  "c-amb",
-				Title:  a.Name + " is ready to promote",
-				Sub:    "— staging " + a.Staging.Tag + " ahead of prod " + a.Prod.Tag,
-				Action: "Promote",
-				Href:   "#modal-promote-" + a.Name,
-			}
-			if a.Changes != nil {
-				item.Note, item.Unread = a.Changes.Note, a.Changes.UnreadNote
-			}
-			o.Attention = append(o.Attention, item)
-		}
-	}
-
-	o.AttnCount = len(o.Attention)
-	if o.AttnCount > 0 {
-		o.AttnHead = fmt.Sprintf("ATTENTION · %d", o.AttnCount)
-	} else {
-		o.AttnHead = "ATTENTION"
-	}
-
-	f.JobCount = len(f.Jobs)
-	for _, j := range f.Jobs {
-		switch j.State {
-		case "failed":
-			f.JobIssues++
-		case "running":
-			o.JobsRunning++
-		}
-	}
-	o.JobsTotal = f.JobCount
-	o.JobsFailed = f.JobIssues
-	f.AppIssues = o.Crash + o.Drift
-
-	for _, j := range f.Jobs {
-		switch j.State {
-		case "running":
-			o.Running = append(o.Running, overviewJob{
-				Name:     j.Name,
-				EnvLabel: j.EnvLabel,
-				EnvClass: j.EnvClass,
-				Meta:     j.App + " " + j.EnvLabel + " · running for " + j.RunningFor,
-			})
-		case "failed":
-			// The overview's RECENT FAILURES column is scoped to the last 24h (its
-			// empty state says so); fleet counts and attention items stay unbounded.
-			if j.LastRunTime.IsZero() || now.Sub(j.LastRunTime) > 24*time.Hour {
-				continue
-			}
-			o.Failed = append(o.Failed, overviewJob{
-				Name:     j.Name,
-				EnvLabel: j.EnvLabel,
-				EnvClass: j.EnvClass,
-				Meta:     j.App + " " + j.EnvLabel + " · " + j.LastRunLabel + " · " + orDash(j.Detail),
-			})
-		}
-	}
-
-	// Next runs: the soonest three real (non-suspended, scheduled) jobs.
-	upcoming := make([]jobView, 0, len(f.Jobs))
-	for _, j := range f.Jobs {
-		if !j.NextTime.IsZero() {
-			upcoming = append(upcoming, j)
-		}
-	}
-	sort.SliceStable(upcoming, func(i, j int) bool {
-		return upcoming[i].NextTime.Before(upcoming[j].NextTime)
-	})
-	for i, j := range upcoming {
-		if i == 3 {
-			break
-		}
-		o.NextRuns = append(o.NextRuns, overviewJob{
-			Name:     j.Name,
-			EnvLabel: j.EnvLabel,
-			EnvClass: j.EnvClass,
-			Meta:     j.App + " · " + stripToday(j.Next),
-		})
-	}
-}
-
-func stripToday(label string) string {
-	return strings.TrimPrefix(label, "today ")
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "—"
-	}
-	return s
 }
