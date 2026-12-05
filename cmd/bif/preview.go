@@ -7,6 +7,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -55,18 +56,22 @@ const (
 func dialPreview() previewAPI { return previewclient.New() }
 
 // previewCmd dispatches `bif preview <subcommand>`, mirroring ib.py's main().
-func previewCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, dial func() previewAPI) int {
+//
+// up's previewEnv is decided here, against the raw stdout: the subcommands
+// replace their streams with the wait indicator's wrappers, and a wrapper is
+// not a terminal to isTerminal.
+func previewCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, tty spinEnv, dial func() previewAPI) int {
 	if len(args) == 0 {
 		outln(stdout, previewUsage)
 		return 1
 	}
 	switch sub := args[0]; sub {
 	case "list":
-		return previewListCmd(ctx, args[1:], stdout, stderr, dial)
+		return previewListCmd(ctx, args[1:], stdout, stderr, tty, dial)
 	case "down":
-		return previewDownCmd(ctx, args[1:], stdin, stdout, stderr, dial)
+		return previewDownCmd(ctx, args[1:], stdin, stdout, stderr, tty, dial)
 	case "up":
-		return previewUpCmd(ctx, args[1:], stdout, stderr, dial, defaultPreviewEnv(stdout))
+		return previewUpCmd(ctx, args[1:], stdout, stderr, tty, dial, defaultPreviewEnv(stdout))
 	default:
 		outf(stdout, "Unknown preview subcommand: %s\n", sub)
 		outln(stdout, "Available subcommands: list, up, down")
@@ -84,7 +89,11 @@ func previewCmd(ctx context.Context, args []string, stdin io.Reader, stdout, std
 // way, and previewclient.NotFoundError already renders as "Preview API error
 // 404: ...", so it falls through the same print as every other failure.
 // Swallowing it would print an empty table claiming there are no previews.
-func previewListCmd(ctx context.Context, args []string, stdout, stderr io.Writer, dial func() previewAPI) int {
+func previewListCmd(ctx context.Context, args []string, stdout, stderr io.Writer, tty spinEnv, dial func() previewAPI) int {
+	spin := newSpinner(stdout, stderr, tty)
+	defer spin.stop()
+	stdout, stderr = spin.stdout(), spin.stderr()
+
 	// ib.py ignores leftover tokens here; this rejects them. Silently
 	// accepting an argument nobody reads is what let `--ttl=8h` through on
 	// `up`, producing a preview that never expired — so the whole preview
@@ -93,7 +102,9 @@ func previewListCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 		outln(stdout, previewListUsage)
 		return 1
 	}
+	spin.wait("reading previews")
 	records, err := dial().List(ctx)
+	spin.stop()
 	if err != nil {
 		outf(stderr, "%v\n", err)
 		return 1
@@ -108,7 +119,11 @@ func previewListCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 // a teardown at a tag they don't believe exists, so "no such preview" is
 // either a typo or a preview already gone. Swallowing it would report a
 // teardown that never happened, which is worse than a spurious failure.
-func previewDownCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, dial func() previewAPI) int {
+func previewDownCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, tty spinEnv, dial func() previewAPI) int {
+	spin := newSpinner(stdout, stderr, tty)
+	defer spin.stop()
+	stdout, stderr = spin.stdout(), spin.stderr()
+
 	args, yes := takeFlag(args, "-y", "--yes")
 	// Exactly one tag. ib.py takes args[0] and drops the rest, so
 	// `ib preview down old-tag new-tag` tears down one of them without a word
@@ -126,7 +141,10 @@ func previewDownCmd(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return 0
 	}
 
-	if err := dial().Delete(ctx, tag); err != nil {
+	spin.wait("tearing down " + tag)
+	err := dial().Delete(ctx, tag)
+	spin.stop()
+	if err != nil {
 		var missing *previewclient.NotFoundError
 		if errors.As(err, &missing) {
 			// ib.py points at itself in this hint; this points at the binary
@@ -209,7 +227,17 @@ func parseUpArgs(args []string) (upArgs, bool) {
 // image was built from, so the finished record can be compared against it. It
 // costs one cheap GET next to a create that takes minutes, and a brand-new
 // preview simply 404s it.
-func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, dial func() previewAPI, env previewEnv) int {
+//
+// The wait indicator covers the requests that are not the poll loop: the
+// lookup, the create and --no-wait's check. It is stopped for the loop. On a
+// terminal the loop draws its own progress on stdout, and two animations would
+// fight over one line; piped, the loop's lines reach the screen through
+// whatever reads the pipe, which a stderr spinner would race.
+func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, tty spinEnv, dial func() previewAPI, env previewEnv) int {
+	spin := newSpinner(stdout, stderr, tty)
+	defer spin.stop()
+	stdout, stderr = spin.stdout(), spin.stderr()
+
 	opts, ok := parseUpArgs(args)
 	if !ok {
 		outln(stdout, previewUpUsage)
@@ -233,6 +261,7 @@ func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	expectedTag := preview.TagForBranch(opts.branch)
 	var before *previewapi.Record
 	if expectedTag != "" {
+		spin.wait("reading preview " + expectedTag)
 		rec, err := lookupPreview(ctx, api, expectedTag)
 		if err != nil {
 			// Not a 404 — lookupPreview absorbs those. A 500 or an
@@ -252,11 +281,13 @@ func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		before = nil
 	}
 
+	spin.wait("requesting preview")
 	created, err := api.Create(ctx, previewapi.CreateRequest{
 		Branch:     opts.branch,
 		TTL:        opts.ttl,
 		AutoUpdate: opts.autoUpdate,
 	})
+	spin.stop()
 	if err != nil {
 		// A 404 stays fatal here, unlike everywhere else in this command: the
 		// create endpoint cannot answer "no such preview" — creating one is
@@ -294,7 +325,9 @@ func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		// dropped, or a tag collision the POST response did not reveal, is
 		// exactly what a --no-wait/CI caller is least likely to notice, and one
 		// request is cheap next to the POST that just ran.
+		spin.wait("checking preview " + tag)
 		record, err := lookupPreview(ctx, api, tag)
+		spin.stop()
 		if err != nil {
 			outf(stderr, "%v\n", err)
 			return 1
@@ -470,10 +503,40 @@ func waitForPreview(p waitParams, stdout, stderr io.Writer, env previewEnv) (*pr
 	var currentStepSince time.Time
 	currentStepStart := env.now()
 	tick := 0
+	drawStep := func() {
+		elapsed := stepElapsed(currentStepSince, currentStepStart, env.now())
+		bar.write(fmt.Sprintf("  %s %s — %s", spinnerFrame(tick), currentStep, formatElapsed(elapsed)))
+		tick++
+	}
+
+	// Between polls the live line keeps moving: the frame advances and the
+	// elapsed time is recomputed, on the same ticker the wait indicator uses.
+	// The animation only ever REDRAWS a line the loop drew — nothing when the
+	// line is clear — so every line the loop finalises or clears, and the
+	// whole piped path, is exactly what it was. The loop's state is shared with
+	// it under mu, which the loop holds everywhere except across the two calls
+	// that block: the sleep and the poll, which are the gaps being filled.
+	var mu sync.Mutex
+	if env.isTTY && env.tick != nil {
+		stopAnimation := animate(env.tick, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if bar.lineLen > 0 && currentStep != "" {
+				drawStep()
+			}
+		})
+		// Deferred before the Unlock below so that it runs after it: stopping
+		// waits for the goroutine, which may itself be waiting on mu.
+		defer stopAnimation()
+	}
+	mu.Lock()
+	defer mu.Unlock()
 
 	for env.now().Before(deadline) {
+		mu.Unlock()
 		env.sleep(previewPollInterval)
 		rec, err := p.poll()
+		mu.Lock()
 		if err != nil {
 			bar.clear()
 			outf(stderr, "%v\n", err)
@@ -515,9 +578,7 @@ func waitForPreview(p waitParams, stdout, stderr io.Writer, env previewEnv) (*pr
 			}
 			currentStepSince = rec.StepSince
 			if env.isTTY {
-				elapsed := stepElapsed(currentStepSince, currentStepStart, env.now())
-				bar.write(fmt.Sprintf("  %s %s — %s", spinnerFrame(tick), rec.Step, formatElapsed(elapsed)))
-				tick++
+				drawStep()
 			}
 		}
 		phase = newPhase

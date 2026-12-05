@@ -348,7 +348,7 @@ func TestTokenFailureIsReportedAndNothingIsSent(t *testing.T) {
 	dial := func() previewAPI { return c }
 
 	var stdout, stderr bytes.Buffer
-	code := previewCmd(context.Background(), []string{"list"}, strings.NewReader(""), &stdout, &stderr, dial)
+	code := previewCmd(context.Background(), []string{"list"}, strings.NewReader(""), &stdout, &stderr, spinEnv{}, dial)
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}
@@ -439,7 +439,7 @@ func TestUnreachableBifrostNamesTheURL(t *testing.T) {
 		Token:   func(context.Context) (string, error) { return "t", nil },
 	}
 	var stdout, stderr bytes.Buffer
-	code := previewCmd(context.Background(), []string{"list"}, strings.NewReader(""), &stdout, &stderr,
+	code := previewCmd(context.Background(), []string{"list"}, strings.NewReader(""), &stdout, &stderr, spinEnv{},
 		func() previewAPI { return c })
 
 	if code != 1 {

@@ -50,7 +50,14 @@ const promoteUsage = "Usage: bif promote <app> [<app> ...] [-y/--yes] [--commits
 // on stderr and nothing else — the output, the prompt and the write are then
 // exactly what they were before this existed. `bif promote bifrost` with
 // GitHub down, or with no token at all, is still the same recovery path.
-func promoteCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, connect func() (promoter, error), dialCommits func(context.Context) (commitReader, error)) int {
+//
+// The wait indicator covers the reads before the plan and each write after the
+// prompt, and is stopped before the plan, the prompt and every result line.
+func promoteCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, tty spinEnv, connect func() (promoter, error), dialCommits func(context.Context) (commitReader, error)) int {
+	spin := newSpinner(stdout, stderr, tty)
+	defer spin.stop()
+	stdout, stderr = spin.stdout(), spin.stderr()
+
 	args, yes := takeFlag(args, "-y", "--yes")
 	args, listCommits := takeFlag(args, "--commits")
 	if len(args) == 0 {
@@ -66,6 +73,7 @@ func promoteCmd(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 
+	spin.wait("reading cluster")
 	cluster, err := connect()
 	if err != nil {
 		outf(stderr, "Error: connecting to the cluster: %v\n", err)
@@ -89,17 +97,21 @@ func promoteCmd(ctx context.Context, args []string, stdin io.Reader, stdout, std
 			queries = append(queries, q)
 		}
 	}
+	if len(queries) > 0 {
+		spin.wait("reading commits from GitHub")
+	}
 	gh, infos, failed, err := readCommits(ctx, promoteCommitTimeout, dialCommits, queries)
 	warnCommits(stderr, err, failed, len(queries))
 	for i := range plans {
 		plans[i].changes = infos[plans[i].app].changes
 	}
+	spin.stop()
 
 	opts := promoteOpts{yes: yes, listCommits: listCommits}
 	if len(plans) == 1 {
-		return promoteOne(ctx, cluster, gh, plans[0], opts, stdin, stdout, stderr)
+		return promoteOne(ctx, cluster, gh, spin, plans[0], opts, stdin, stdout, stderr)
 	}
-	return promoteMany(ctx, cluster, gh, plans, opts, stdin, stdout, stderr)
+	return promoteMany(ctx, cluster, gh, spin, plans, opts, stdin, stdout, stderr)
 }
 
 // promoteOpts is the flags, bundled so the two renderings take the same ones.
@@ -257,7 +269,7 @@ func planPromotion(app string, stagingImages, prodImages []string) promotePlan {
 // conditional on commits having been read: the block above the verdict, the
 // sentence in the prompt, the label removal after the write. With p.changes
 // nil every one of them is absent and this is the old function.
-func promoteOne(ctx context.Context, cluster promoter, gh commitReader, p promotePlan, opts promoteOpts, stdin io.Reader, stdout, stderr io.Writer) int {
+func promoteOne(ctx context.Context, cluster promoter, gh commitReader, spin *spinner, p promotePlan, opts promoteOpts, stdin io.Reader, stdout, stderr io.Writer) int {
 	renderPromoteCheck(stdout, p, opts.listCommits)
 	if p.outcome != outcomePromote {
 		if p.outcome.refused() {
@@ -269,10 +281,10 @@ func promoteOne(ctx context.Context, cluster promoter, gh commitReader, p promot
 		outln(stdout, "Aborted.")
 		return 0
 	}
-	if !executePromotion(ctx, cluster, stdout, p) {
+	if !executePromotion(ctx, cluster, spin, stdout, p) {
 		return 1
 	}
-	settleUnread(ctx, gh, p, !opts.yes, stdout, stderr)
+	settleUnread(ctx, gh, spin, p, !opts.yes, stdout, stderr)
 	return 0
 }
 
@@ -324,13 +336,16 @@ func renderPromoteCheck(w io.Writer, p promotePlan, listCommits bool) {
 
 // executePromotion performs the one write this CLI makes, and reports it.
 // Returns whether prod actually moved.
-func executePromotion(ctx context.Context, cluster promoter, w io.Writer, p promotePlan) bool {
+func executePromotion(ctx context.Context, cluster promoter, spin *spinner, w io.Writer, p promotePlan) bool {
 	// ib.py shells out to kubectl and prints the command; this patches through
 	// client-go. The line is kept because it says what is about to happen to
 	// which object, and an operator who wants to inspect or undo it needs
 	// exactly that.
 	outf(w, "\nRunning: kubectl patch application %s-prod -n %s\n", p.app, argoNamespace)
-	if err := cluster.PatchAppImage(ctx, p.app, "prod", p.newImage); err != nil {
+	spin.wait("promoting " + p.app)
+	err := cluster.PatchAppImage(ctx, p.app, "prod", p.newImage)
+	spin.stop()
+	if err != nil {
 		outln(w, "\n✗ Promotion failed")
 		if msg := strings.TrimSpace(err.Error()); msg != "" {
 			outf(w, "  %s\n", msg)
@@ -371,7 +386,7 @@ func executePromotion(ctx context.Context, cluster promoter, w io.Writer, p prom
 // service's labels come off only after ITS promotion succeeded. A service
 // whose write failed keeps its labels — it was not promoted, so it was not
 // reviewed-at-promotion either.
-func promoteMany(ctx context.Context, cluster promoter, gh commitReader, plans []promotePlan, opts promoteOpts, stdin io.Reader, stdout, stderr io.Writer) int {
+func promoteMany(ctx context.Context, cluster promoter, gh commitReader, spin *spinner, plans []promotePlan, opts promoteOpts, stdin io.Reader, stdout, stderr io.Writer) int {
 	yes := opts.yes
 	renderPromotePlans(stdout, plans, opts.listCommits)
 
@@ -416,9 +431,9 @@ func promoteMany(ctx context.Context, cluster promoter, gh commitReader, plans [
 
 	var promoted, failed []string
 	for _, p := range todo {
-		if executePromotion(ctx, cluster, stdout, p) {
+		if executePromotion(ctx, cluster, spin, stdout, p) {
 			promoted = append(promoted, p.app)
-			settleUnread(ctx, gh, p, !yes, stdout, stderr)
+			settleUnread(ctx, gh, spin, p, !yes, stdout, stderr)
 		} else {
 			failed = append(failed, p.app)
 		}

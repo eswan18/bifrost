@@ -131,7 +131,7 @@ func ttyEnv(c *fakeClock) previewEnv {
 // execUp runs one `bif preview up ...` against the fake.
 func execUp(f *fakeBifrost, env previewEnv, args ...string) (stdout, stderr string, code int) {
 	var out, errb bytes.Buffer
-	code = previewUpCmd(context.Background(), args, &out, &errb, f.dial(), env)
+	code = previewUpCmd(context.Background(), args, &out, &errb, spinEnv{}, f.dial(), env)
 	return out.String(), errb.String(), code
 }
 
