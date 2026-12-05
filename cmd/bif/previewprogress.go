@@ -40,10 +40,15 @@ const previewWaitTimeout = 30 * time.Minute
 // worst possible place for a rendering path to first execute. Injecting it
 // also means the poll loop's tests neither sleep nor depend on wall-clock
 // time: a 30-minute timeout is asserted in microseconds.
+//
+// tick animates the progress line between polls (see animate). nil means no
+// animation — one frame per poll — which is what the tests that pin the TTY
+// output byte for byte run with.
 type previewEnv struct {
 	now   func() time.Time
 	sleep func(time.Duration)
 	isTTY bool
+	tick  ticker
 }
 
 // defaultPreviewEnv is the real world: the real clock, a real sleep, and a
@@ -53,7 +58,7 @@ type previewEnv struct {
 // the escape sequences would go. `bif preview up > log` must take the plain
 // path even though the process still has a terminal on stderr.
 func defaultPreviewEnv(stdout io.Writer) previewEnv {
-	return previewEnv{now: time.Now, sleep: time.Sleep, isTTY: isTerminal(stdout)}
+	return previewEnv{now: time.Now, sleep: time.Sleep, isTTY: isTerminal(stdout), tick: realTicker}
 }
 
 // isTerminal reports whether w is a terminal.

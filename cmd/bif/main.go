@@ -110,19 +110,24 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 1
 	}
 
+	// The three commands that wait on the network get a wait indicator
+	// (spinner.go), decided against stderr. completion and __complete get
+	// none, and not by a flag: they are never handed a spinEnv, because the
+	// shell runs __complete on TAB and anything it drew would land in the
+	// operator's command line.
 	switch cmd := args[0]; cmd {
 	case "status":
 		// status gets the read-only view of the connection, not the one
 		// promote uses. See readOnly. It is also the only command handed the
 		// Cloud Build and Artifact Registry connections, and its view of
 		// GitHub is narrowed the same way the cluster's is.
-		return statusCmd(ctx, args[1:], stdout, stderr, readOnly(connect), connectBuilds, connectDigests, readOnlyCommits(connectCommits))
+		return statusCmd(ctx, args[1:], stdout, stderr, defaultSpinEnv(stderr), readOnly(connect), connectBuilds, connectDigests, readOnlyCommits(connectCommits))
 	case "promote":
 		// promote's one third party is GitHub, and only as decoration on a
 		// decision already made from the cluster — see promoteCmd.
-		return promoteCmd(ctx, args[1:], stdin, stdout, stderr, connect, connectCommits)
+		return promoteCmd(ctx, args[1:], stdin, stdout, stderr, defaultSpinEnv(stderr), connect, connectCommits)
 	case "preview":
-		return previewCmd(ctx, args[1:], stdin, stdout, stderr, connectPreview)
+		return previewCmd(ctx, args[1:], stdin, stdout, stderr, defaultSpinEnv(stderr), connectPreview)
 	case "completion":
 		return completionCmd(args[1:], stdout)
 	case "__complete":

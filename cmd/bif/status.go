@@ -296,7 +296,14 @@ func takeVerbosity(args []string) ([]string, verbosity) {
 // service is out of sync between two tags that both name a commit — see
 // commitQueries. The default list, -q and --attention never touch it, so all
 // three print exactly what they did before it existed.
-func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, connect func() (podLister, error), dialBuilds func(context.Context) (buildLister, error), dialDigests func(context.Context) (digestResolver, error), dialCommits func(context.Context) (commitLister, error)) int {
+//
+// Every phase that waits on the network names itself on the wait indicator,
+// which is stopped before anything is printed to stdout.
+func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, tty spinEnv, connect func() (podLister, error), dialBuilds func(context.Context) (buildLister, error), dialDigests func(context.Context) (digestResolver, error), dialCommits func(context.Context) (commitLister, error)) int {
+	spin := newSpinner(stdout, stderr, tty)
+	defer spin.stop()
+	stdout, stderr = spin.stdout(), spin.stderr()
+
 	args, quiet := takeFlag(args, "-q", "--quiet")
 	args, attention := takeFlag(args, "-a", "--attention")
 	args, level := takeVerbosity(args)
@@ -350,6 +357,9 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 		builds = fetchBuilds(ctx, dialBuilds)
 	}
 
+	// Before connect, not after: building the client can run the kubeconfig's
+	// auth plugin, which is itself a network call.
+	spin.wait("reading cluster")
 	cluster, err := connect()
 	if err != nil {
 		outf(stderr, "Error: connecting to the cluster: %v\n", err)
@@ -358,6 +368,7 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 
 	var set buildSet
 	if builds != nil {
+		spin.wait("reading Cloud Build")
 		set = <-builds
 		if w := gcb.NoGlobalWarning(set.locations); w != "" && set.locations != nil {
 			outf(stderr, "%s\n", w)
@@ -380,8 +391,9 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 		}
 	}
 
+	spin.wait("reading cluster")
 	if attention {
-		return attentionReport(ctx, stdout, stderr, cluster, reg, apps, set, dialDigests, time.Now())
+		return attentionReport(ctx, spin, stdout, stderr, cluster, reg, apps, set, dialDigests, time.Now())
 	}
 
 	// Every service is read before anything prints, because the table's
@@ -403,6 +415,9 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 	// build column this is an annotation and its absence is not a state.
 	if level > listOutput {
 		queries := commitQueries(reg, services, level == detailOutput)
+		if len(queries) > 0 {
+			spin.wait("reading commits from GitHub")
+		}
 		_, infos, failed, err := readCommits(ctx, statusCommitTimeout, dialCommits, queries)
 		warnCommits(stderr, err, failed, len(queries))
 		for i := range services {
@@ -410,6 +425,7 @@ func statusCmd(ctx context.Context, args []string, stdout, stderr io.Writer, con
 		}
 	}
 
+	spin.stop()
 	switch level {
 	case tableOutput:
 		writeTable(stdout, services, time.Now())
@@ -988,7 +1004,7 @@ const attentionAllClear = "Nothing needs attention."
 // -q` does, it costs the same single LatestBuilds call (that call answers for
 // the whole fleet regardless), and refusing it would make one flag combination
 // an error for no reason a user could predict.
-func attentionReport(ctx context.Context, stdout, stderr io.Writer, cluster podLister, reg registry.Registry, apps []string, set buildSet, dialDigests func(context.Context) (digestResolver, error), now time.Time) int {
+func attentionReport(ctx context.Context, spin *spinner, stdout, stderr io.Writer, cluster podLister, reg registry.Registry, apps []string, set buildSet, dialDigests func(context.Context) (digestResolver, error), now time.Time) int {
 	// The cluster is read for every service FIRST, and the registry afterwards,
 	// because the second read's size depends on the first: only a service whose
 	// build tag and staging tag differ has anything to resolve, and on a fleet
@@ -1010,7 +1026,11 @@ func attentionReport(ctx context.Context, stdout, stderr io.Writer, cluster podL
 			candidates[app] = c
 		}
 	}
+	if len(candidates) > 0 {
+		spin.wait("reading Artifact Registry")
+	}
 	sameContent := resolveSameContent(ctx, dialDigests, candidates)
+	spin.stop()
 
 	type line struct {
 		app string

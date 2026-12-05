@@ -438,7 +438,7 @@ func markReadClause(refs []string) string {
 // because the label is now wrong in the direction that nags (still unread,
 // already promoted) and the operator should not have to go and work out how to
 // fix it.
-func settleUnread(ctx context.Context, gh commitReader, p promotePlan, confirmed bool, stdout, stderr io.Writer) {
+func settleUnread(ctx context.Context, gh commitReader, spin *spinner, p promotePlan, confirmed bool, stdout, stderr io.Writer) {
 	prs := p.unreadPRs()
 	if len(prs) == 0 {
 		return
@@ -455,6 +455,7 @@ func settleUnread(ctx context.Context, gh commitReader, p promotePlan, confirmed
 
 	ctx, cancel := context.WithTimeout(ctx, markReadTimeout)
 	defer cancel()
+	spin.wait("marking PRs as read")
 	var marked []int
 	for _, pr := range prs {
 		if err := gh.MarkRead(ctx, p.repo.owner, p.repo.repo, pr); err != nil {
@@ -464,6 +465,7 @@ func settleUnread(ctx context.Context, gh commitReader, p promotePlan, confirmed
 		}
 		marked = append(marked, pr)
 	}
+	spin.stop()
 	if len(marked) > 0 {
 		// Every number is named here, with no "and N more": this is the record
 		// of a write, and a record that summarises is one you have to go and
