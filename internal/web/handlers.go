@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -54,41 +55,33 @@ type Handlers struct {
 	commitBudget time.Duration
 }
 
-// pageVM is the view model handed to every rendered template. The dashboard
-// pages share the header/tab chrome (hence the tab counts and theme on the
-// same struct); login/error set Dashboard=false and use only Theme/Message.
+// pageVM is the view model handed to every rendered template. Login and
+// error pages set Dashboard=false and use only Theme and Message.
 type pageVM struct {
 	Title      string
-	Theme      string // "light" | "dark"
-	ThemeLabel string
+	Theme      string // "light" | "dark" | "" (no cookie: follow the system)
 	Session    *auth.Session
 	Flash      *Flash
 	CSRF       string
 	Dashboard  bool
-	Tab        string // "overview" | "apps" | "jobs" | "previews"
+	Home       bool   // the home page; other pages get a back link
 	RefreshURL string // polling fragment endpoint for this page
 	AnyActive  bool   // something in flight → fast poll cadence
 
-	AppCount  int
-	AppIssues int
-	JobCount  int
-	JobIssues int
-	// PreviewCount is only ever populated on the previews page itself (see
-	// previewsPage) — computing it fleet-wide would cost a namespace list on
-	// every dashboard render just to feed a nav badge. base.html's tabs block
-	// renders the count span conditionally so other tabs simply show no badge.
-	PreviewCount int
-
-	Apps     []appView
-	Overview *overviewData
-	Jobs     *jobsPage
-	Previews []previewapi.Record
-	// Preview switches the previews template from the tab's list to the
-	// per-preview detail page (previews.html's "tab-body" dispatches on it).
-	// nil on the tab itself and on every other page.
-	Preview *previewDetail
+	Apps       []appView // home: in row order
+	FailedJobs int
+	Previews   previewsView
+	Jobs       *jobsPage
+	Preview    *previewDetail // the per-preview page
 
 	Message string // error page
+}
+
+// previewsView is the home page's Previews section.
+type previewsView struct {
+	Off     bool // no orchestrator: previews are not configured on this bifrost
+	Failed  bool // the namespace list failed; Deploys still renders
+	Records []previewapi.Record
 }
 
 type jobsPage struct {
@@ -107,89 +100,77 @@ type jobOption struct {
 
 // --- page handlers -----------------------------------------------------------
 
-func (h *Handlers) Overview(w http.ResponseWriter, r *http.Request) {
+func (h *Handlers) Home(w http.ResponseWriter, r *http.Request) {
 	// "GET /" is a catch-all pattern: 404 anything that isn't the root so
 	// favicon/scanner hits don't trigger a full fleet collection.
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
-	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "overview", "/partial/overview", f)
+	vm := h.homeVM(r)
 	vm.Flash = TakeFlash(w, r)
-	h.render(w, "overview", vm)
+	h.render(w, "home", vm)
 }
 
-func (h *Handlers) Apps(w http.ResponseWriter, r *http.Request) {
+func (h *Handlers) HomeFragment(w http.ResponseWriter, r *http.Request) {
+	h.renderNamed(w, "home", "live", h.homeVM(r))
+}
+
+// RedirectHome answers the routes the home page replaced (/apps, /previews),
+// so bookmarks keep working.
+func RedirectHome(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (h *Handlers) homeVM(r *http.Request) pageVM {
+	var pv previewsView
+	done := make(chan struct{})
+	go func() { defer close(done); pv = h.previewsSection(r.Context()) }()
 	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "apps", "/partial/apps", f)
-	vm.Flash = TakeFlash(w, r)
-	h.render(w, "apps", vm)
+	<-done
+
+	vm := h.dashboardVM(r, "/partial/home")
+	vm.Home = true
+	vm.Apps = sortRows(f.Apps)
+	vm.FailedJobs = f.FailedJobs
+	vm.Previews = pv
+	// A preview mid-creation is in flight too: its steps last seconds, and
+	// the idle cadence would show almost none of them.
+	vm.AnyActive = f.anyActive() || anyPreviewCreating(pv.Records)
+	return vm
+}
+
+// previewsSection lists previews for the home page. A failed list is reported
+// as one line in the section and never fails the page.
+func (h *Handlers) previewsSection(ctx context.Context) previewsView {
+	if h.Orch == nil {
+		return previewsView{Off: true}
+	}
+	records, err := h.assemblePreviews(ctx)
+	if err != nil {
+		slog.Error("assemble previews failed", "err", err)
+		return previewsView{Failed: true}
+	}
+	return previewsView{Records: records}
 }
 
 func (h *Handlers) Jobs(w http.ResponseWriter, r *http.Request) {
-	f := h.assembleFleet(r.Context())
-	filter := h.jobFilter(r)
-	vm := h.dashboardVM(r, "jobs", h.jobsRefreshURL(filter), f)
-	vm.Jobs = buildJobsPage(f, filter)
+	vm := h.jobsVM(r)
 	vm.Flash = TakeFlash(w, r)
 	h.render(w, "jobs", vm)
 }
 
-func (h *Handlers) Previews(w http.ResponseWriter, r *http.Request) {
-	h.previewsPage(w, r, true)
-}
-
-func (h *Handlers) PreviewsFragment(w http.ResponseWriter, r *http.Request) {
-	h.previewsPage(w, r, false)
-}
-
-func (h *Handlers) previewsPage(w http.ResponseWriter, r *http.Request, full bool) {
-	records, err := h.assemblePreviews(r.Context())
-	if err != nil {
-		slog.Error("assemble previews failed", "err", err)
-		records = nil
-	}
-	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "previews", "/partial/previews", f)
-	vm.Previews = records
-	vm.PreviewCount = len(records)
-	// dashboardVM's AnyActive is purely fleet-derived (an app deploying or
-	// building, a job running), and a preview mid-creation is none of those —
-	// so on an otherwise-idle fleet this tab would poll at the 30s IDLE
-	// cadence while the steps it renders ("branching databases", "copying
-	// secrets", "applying manifests") each last a few seconds, and would
-	// simply never show most of them. A creating preview is exactly the
-	// "something is in flight" the fast cadence exists for.
-	vm.AnyActive = vm.AnyActive || anyPreviewCreating(records)
-	if full {
-		vm.Flash = TakeFlash(w, r)
-		h.render(w, "previews", vm)
-		return
-	}
-	h.renderNamed(w, "previews", "tab-body", vm)
-}
-
-// --- polling fragments -------------------------------------------------------
-
-func (h *Handlers) OverviewFragment(w http.ResponseWriter, r *http.Request) {
-	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "overview", "/partial/overview", f)
-	h.renderNamed(w, "overview", "tab-body", vm)
-}
-
-func (h *Handlers) AppsFragment(w http.ResponseWriter, r *http.Request) {
-	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "apps", "/partial/apps", f)
-	h.renderNamed(w, "apps", "tab-body", vm)
-}
-
 func (h *Handlers) JobsFragment(w http.ResponseWriter, r *http.Request) {
+	h.renderNamed(w, "jobs", "live", h.jobsVM(r))
+}
+
+func (h *Handlers) jobsVM(r *http.Request) pageVM {
 	f := h.assembleFleet(r.Context())
 	filter := h.jobFilter(r)
-	vm := h.dashboardVM(r, "jobs", h.jobsRefreshURL(filter), f)
+	vm := h.dashboardVM(r, h.jobsRefreshURL(filter))
 	vm.Jobs = buildJobsPage(f, filter)
-	h.renderNamed(w, "jobs", "tab-body", vm)
+	vm.AnyActive = f.anyActive()
+	return vm
 }
 
 // jobFilter returns the ?app= filter, or "" when absent or not a known service
@@ -237,7 +218,7 @@ func buildJobsPage(f *fleet, filter string) *jobsPage {
 		}
 		jp.SummaryLabel = fmt.Sprintf("%d %s · %s", len(jobs), noun, filter)
 	} else {
-		jp.SummaryLabel = fmt.Sprintf("%d jobs across %d apps", f.JobCount, jp.TotalApps)
+		jp.SummaryLabel = fmt.Sprintf("%d jobs across %d apps", len(f.Jobs), jp.TotalApps)
 	}
 	return jp
 }
@@ -245,29 +226,19 @@ func buildJobsPage(f *fleet, filter string) *jobsPage {
 // dashboardVM builds the shared page model. The flash is taken separately by
 // the full-page handlers — a fragment poll must never consume it, or the user
 // would never see the promote/rollback result.
-func (h *Handlers) dashboardVM(r *http.Request, tab, refresh string, f *fleet) pageVM {
+func (h *Handlers) dashboardVM(r *http.Request, refresh string) pageVM {
 	sess := auth.SessionFromContext(r.Context())
-	theme := themeFrom(r)
 	csrf := ""
 	if sess != nil {
 		csrf = auth.CSRFToken(h.Cfg.SessionSecret, sess.ID)
 	}
 	return pageVM{
 		Title:      "Bifrost",
-		Theme:      theme,
-		ThemeLabel: themeLabel(theme),
+		Theme:      themeFrom(r),
 		Session:    sess,
 		CSRF:       csrf,
 		Dashboard:  true,
-		Tab:        tab,
 		RefreshURL: refresh,
-		AnyActive:  f.anyActive(),
-		AppCount:   f.AppCount,
-		AppIssues:  f.AppIssues,
-		JobCount:   f.JobCount,
-		JobIssues:  f.JobIssues,
-		Apps:       f.Apps,
-		Overview:   &f.Overview,
 	}
 }
 
@@ -559,23 +530,18 @@ func (h *Handlers) knownService(name string) bool {
 	return ok
 }
 
+// themeFrom reads the bifrost_theme cookie. "" means no choice was made, and
+// the page follows prefers-color-scheme.
 func themeFrom(r *http.Request) string {
-	if c, err := r.Cookie("bifrost_theme"); err == nil && c.Value == "dark" {
-		return "dark"
+	if c, err := r.Cookie("bifrost_theme"); err == nil && (c.Value == "dark" || c.Value == "light") {
+		return c.Value
 	}
-	return "light"
+	return ""
 }
 
-func themeLabel(theme string) string {
-	if theme == "dark" {
-		return "◐ dark"
-	}
-	return "☀ light"
-}
-
-// backTo returns the dashboard page a no-JS mutation should redirect to,
-// preserving the Jobs filter. It only trusts known dashboard paths so the
-// Referer can't bounce the user off-site.
+// backTo returns the page a no-JS mutation should redirect to: the Jobs page
+// with its filter, or else home. It only trusts known paths so the Referer
+// can't bounce the user off-site.
 func backTo(r *http.Request) string {
 	ref := r.Referer()
 	if ref == "" {
@@ -585,15 +551,13 @@ func backTo(r *http.Request) string {
 	if err != nil {
 		return "/"
 	}
-	switch u.Path {
-	case "/", "/apps", "/jobs":
-		if u.RawQuery != "" {
-			return u.Path + "?" + u.RawQuery
-		}
-		return u.Path
-	default:
+	if u.Path != "/jobs" {
 		return "/"
 	}
+	if u.RawQuery != "" {
+		return "/jobs?" + u.RawQuery
+	}
+	return "/jobs"
 }
 
 // buildPipelineURL links a service to its Cloud Build trigger's build history

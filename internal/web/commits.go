@@ -278,7 +278,7 @@ type changesView struct {
 	// the page shows one quiet line in the promote dialog and nothing else.
 	Unavailable bool
 
-	Note       string // "21 to promote" — the quiet half of the card note
+	Note       string // "21 changes" — the quiet half of the row note
 	UnreadNote string // "1 unread"; "" at zero
 
 	UnreadHead string      // "1 change nobody has read"
@@ -308,7 +308,7 @@ var linkableSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 
 // buildChanges lays a range out. It returns nil for an empty one: staging and
 // prod can differ with no commits in this direction (prod ahead after a
-// rollback), and "0 to promote" would be a puzzle, not information.
+// rollback), and "0 changes" would be a puzzle, not information.
 func buildChanges(owner, repo string, r commitlog.Range) *changesView {
 	if r.Total == 0 {
 		return nil
@@ -316,7 +316,7 @@ func buildChanges(owner, repo string, r commitlog.Range) *changesView {
 	repoBase := "https://github.com/" + url.PathEscape(owner) + "/" + url.PathEscape(repo)
 
 	v := &changesView{
-		Note:      fmt.Sprintf("%d to promote", r.Total),
+		Note:      plural(r.Total, "change"),
 		UnreadPRs: r.UnreadPRs(),
 		AllLabel:  fmt.Sprintf("All %s", plural(len(r.Commits), "commit")),
 	}

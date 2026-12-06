@@ -15,7 +15,7 @@ type triggerLister interface {
 }
 
 // resolveTriggers finds, once, the trigger each service builds with: by name,
-// "{service}-build" for the Apps tab (returned keyed by service) and
+// "{service}-build" for the home page (returned keyed by service) and
 // "{service}-preview-build" for the preview orchestrator (keyed by that full
 // name, which is the orchestrator's own lookup key). Each keeps the Cloud
 // Build location it was found in. A name found in two locations uses the

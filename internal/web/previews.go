@@ -127,9 +127,8 @@ func recordFromNamespace(ns kube.NamespaceInfo) previewapi.Record {
 
 // anyPreviewCreating reports whether any preview is mid-creation, i.e.
 // whether an Up is (as far as the cluster's annotations say) still running
-// and writing new steps. previewsPage ORs this into the page's AnyActive so
-// the Previews tab polls on the fast cadence while that's true; see the
-// comment there for why the fleet-derived signal alone isn't enough.
+// and writing new steps. The home page ORs this into its AnyActive so it
+// polls on the fast cadence while that's true.
 func anyPreviewCreating(records []previewapi.Record) bool {
 	for _, rec := range records {
 		if rec.Phase == "creating" {
@@ -244,7 +243,7 @@ const (
 	// detailPending: the orchestrator holds the tag but no namespace exists
 	// yet (an Up before EnsureNamespace, or a Down still deleting Neon
 	// branches). previewByTag deliberately 404s for this — DeletePreviewJSON
-	// depends on that — so the click-through from the Previews tab, where the
+	// depends on that — so the click-through from the home page, where the
 	// same tag DOES appear as a synthesized busy row, lands here. Rec is
 	// busyRecord's synthesis, exactly what the list shows.
 	detailPending previewDetailState = "pending"
@@ -268,9 +267,8 @@ type previewDetail struct {
 
 // Active reports whether something is in flight for this tag. base.html's
 // poller drops from the 30s idle cadence to 4s whenever a [data-active] sits
-// inside #tab-body, and this is what the detail template puts one there for —
-// the same mechanism (and the same reasoning) as previewsPage's AnyActive,
-// narrowed from "any preview" to this one.
+// inside #live, and this is what the detail template puts one there for —
+// the same mechanism as the home page's AnyActive, narrowed to this preview.
 //
 // Busy covers the synthesized pending record (which is nothing BUT a claim)
 // and a real record the orchestrator is re-running or tearing down; "creating"
@@ -337,27 +335,21 @@ func (h *Handlers) Preview(w http.ResponseWriter, r *http.Request) {
 }
 
 // PreviewFragment serves GET /partial/previews/{tag}, the polled fragment the
-// page swaps into #tab-body.
+// page swaps into #live.
 func (h *Handlers) PreviewFragment(w http.ResponseWriter, r *http.Request) {
 	h.previewPage(w, r, false)
 }
 
-// previewPage renders the detail page, full or as the tab-body fragment.
-//
-// Both go through the "previews" template set — the detail body lives in
-// previews.html beside the tab's, and "tab-body" dispatches on vm.Preview —
-// so the two share preview-phase and preview-expiry outright instead of
-// growing a second, subtly different copy of each in a file of their own.
+// previewPage renders the detail page, full or as the #live fragment.
 func (h *Handlers) previewPage(w http.ResponseWriter, r *http.Request, full bool) {
 	tag := r.PathValue("tag")
 	detail := h.previewDetailFor(r.Context(), tag)
-	f := h.assembleFleet(r.Context())
-	vm := h.dashboardVM(r, "previews", previewRefreshURL(tag), f)
+	vm := h.dashboardVM(r, previewRefreshURL(tag))
 	vm.Preview = &detail
-	vm.AnyActive = vm.AnyActive || detail.Active()
+	vm.AnyActive = detail.Active()
 	if full {
 		vm.Flash = TakeFlash(w, r)
-		h.renderStatus(w, "previews", detail.Status(), vm)
+		h.renderStatus(w, "preview", detail.Status(), vm)
 		return
 	}
 	// The fragment answers 200 for every state, including the two the full
@@ -366,7 +358,7 @@ func (h *Handlers) previewPage(w http.ResponseWriter, r *http.Request, full bool
 	// torn down while its page is open would freeze on the old content instead
 	// of turning into the not-found body. The status belongs to the page a
 	// human (or a monitor) requested, not to a background poll.
-	h.renderNamed(w, "previews", "tab-body", vm)
+	h.renderNamed(w, "preview", "live", vm)
 }
 
 // previewHealth summarizes pod health namespace-wide; errors degrade to

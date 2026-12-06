@@ -1,9 +1,7 @@
 {{define "content"}}
-<div class="app-shell"><div class="auth-page">
-  <div class="auth-card">
-    <div class="auth-title">Bifrost</div>
-    <div class="flash flash-error auth-flash">{{.Message}}</div>
-    <a href="/auth/login" class="pill pill-primary">Try signing in again</a>
-  </div>
-</div></div>
+<div class="page auth">
+  <div class="brand">Bifrost</div>
+  <div class="flash flash-error">{{.Message}}</div>
+  <a href="/auth/login" class="btn">Try signing in again</a>
+</div>
 {{end}}

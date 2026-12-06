@@ -1,0 +1,31 @@
+{{define "live"}}
+{{$d := .Preview}}
+<section class="preview-detail"{{if $d.Active}} data-active{{end}}>
+  <h1 class="title mono">{{$d.Tag}}</h1>
+  {{if eq $d.State "found"}}
+  <p class="status">{{template "pv-status" $d.Rec}}{{with $d.StepFor}} <span class="c-faint">· running {{.}}</span>{{end}}</p>
+  {{if $d.Rec.URLs}}
+  <ul class="urls">
+    {{range $app, $url := $d.Rec.URLs}}<li><span class="k">{{$app}}</span><a href="{{$url}}" target="_blank" rel="noopener">{{$url}}</a></li>{{end}}
+  </ul>
+  {{else}}
+  <p class="empty">No URLs yet — they appear once this preview's members are resolved.</p>
+  {{end}}
+  <dl class="kv">
+    <dt>BRANCH</dt><dd class="mono">{{or $d.Rec.Branch "—"}}</dd>
+    <dt>HEALTH</dt><dd>{{$d.Rec.Health}}</dd>
+    <dt>CREATED</dt><dd{{if not $d.Rec.CreatedAt.IsZero}} title="{{abstime $d.Rec.CreatedAt}}"{{end}}>{{or (reltime $d.Rec.CreatedAt) "—"}}{{with expiry $d.Rec.ExpiresAt}} · {{.}}{{end}}</dd>
+    <dt>AUTO-UPDATE</dt><dd>{{if $d.Rec.AutoUpdate}}on{{else}}off{{end}}</dd>
+  </dl>
+  {{else if eq $d.State "pending"}}
+  {{/* A claimed tag with no namespace yet: previewByTag 404s for it on
+       purpose (DELETE depends on that), so the page explains, and stays
+       data-active until the real preview appears. */}}
+  <p class="status"><span class="c-blu">This preview is mid-operation.</span> Bifrost is holding the tag while an <code>up</code> or <code>down</code> finishes, and there is no namespace behind it yet. This page updates itself.</p>
+  {{else if eq $d.State "unavailable"}}
+  <p class="status c-red">Could not read this preview from the cluster, so whether it exists is unknown. This page keeps trying.</p>
+  {{else}}
+  <p class="status">No preview environment with this tag. It may have been torn down, or expired and been reclaimed.</p>
+  {{end}}
+</section>
+{{end}}

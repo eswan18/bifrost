@@ -1,5 +1,5 @@
 {{define "base"}}<!DOCTYPE html>
-<html lang="en">
+<html lang="en"{{with .Theme}} data-theme="{{.}}"{{end}}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,187 +9,44 @@
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css{{with cssVersion}}?v={{.}}{{end}}">
 </head>
-<body data-theme="{{.Theme}}" data-refresh="{{.RefreshURL}}">
+<body data-refresh="{{.RefreshURL}}">
   {{template "content" .}}
   {{if .Dashboard}}{{template "dashboard-js" .}}{{end}}
 </body>
 </html>{{end}}
 
-{{/* content is the shared dashboard shell. login.html and error.html each
-     redefine "content" to override this with their own plain, centered page. */}}
+{{/* The dashboard shell. login.html and error.html redefine "content". */}}
 {{define "content"}}
-<div class="app-shell"><div class="page">
-  {{template "header" .}}
-  {{template "flashbar" .}}
-  {{template "tabs" .}}
-  <div id="tab-body">{{template "tab-body" .}}</div>
-</div></div>
-{{if .Dashboard}}{{template "modals" .}}{{end}}
-{{end}}
-
-{{define "header"}}
-<div class="header">
-  <div class="brand">Bifrost</div>
-  <div class="header-right">
-    <span id="refreshed" class="refreshed">refreshed just now</span>
-    <button id="theme-toggle" type="button" class="theme-toggle">{{.ThemeLabel}}</button>
-    {{if .Session}}
-    <form method="POST" action="/auth/logout" class="signout-form">
-      <button type="submit" class="theme-toggle">Sign out</button>
-    </form>
-    {{end}}
-  </div>
-</div>
-{{end}}
-
-{{define "flashbar"}}
-{{if .Flash}}
-<div class="flash flash-{{if eq (printf "%s" .Flash.Kind) "error"}}error{{else}}ok{{end}}">{{.Flash.Msg}}</div>
-{{end}}
-{{end}}
-
-{{define "tabs"}}
-<div class="tabs">
-  <a href="/" class="tab{{if eq .Tab "overview"}} active{{end}}">Overview</a>
-  <a href="/apps" class="tab{{if eq .Tab "apps"}} active{{end}}">Apps<span class="tab-count">{{.AppCount}}</span>{{if .AppIssues}}<span class="tab-issue">{{.AppIssues}}</span>{{end}}</a>
-  <a href="/jobs" class="tab{{if eq .Tab "jobs"}} active{{end}}">Jobs<span class="tab-count">{{.JobCount}}</span>{{if .JobIssues}}<span class="tab-issue">{{.JobIssues}}</span>{{end}}</a>
-  <a href="/previews" class="tab{{if eq .Tab "previews"}} active{{end}}">Previews{{if .PreviewCount}}<span class="tab-count">{{.PreviewCount}}</span>{{end}}</a>
-</div>
-{{end}}
-
-{{/* modals: one promote modal per drifted app, one rollback modal per app.
-     Opened by :target (href="#modal-…"), so they work with JS disabled; the
-     confirm buttons are real form POSTs the dashboard JS upgrades to fetch. */}}
-{{define "modals"}}
-{{$csrf := .CSRF}}
-{{range .Apps}}
-  {{if .NewProdTag}}
-  <div id="modal-promote-{{.Name}}" class="modal">
-    <a href="#close" class="modal-backdrop" aria-label="Close"></a>
-    <div class="modal-panel">
-      <div class="modal-head">
-        <div class="modal-title">Promote {{.Name}}</div>
-        <a href="#close" class="modal-x" aria-label="Close">✕</a>
-      </div>
-      <div class="modal-sub">The staging image will replace the production image.</div>
-      <div class="modal-rows">
-        <div class="modal-row">
-          <div class="micro">PRODUCTION</div>
-          <div class="hash-diff"><span class="from">{{.PromoteFrom}}</span><span class="arrow">→</span><span class="to">{{.PromoteTo}}</span></div>
-          <div class="modal-note">{{.PromoteNote}}</div>
-          {{- with .Changes}}{{template "promote-changes" .}}{{end}}
-          <form method="POST" action="/services/{{.Name}}/promote" class="js-mutate{{if .Changes}} promote-confirm{{end}}" data-service="{{.Name}}" data-env="prod" data-newtag="{{.PromoteTo}}">
-            <input type="hidden" name="csrf" value="{{$csrf}}">
-            <input type="hidden" name="expected_sha" value="{{.PromoteTo}}">
-            {{- with .Changes}}{{range .UnreadPRs}}
-            <input type="hidden" name="unread_pr" value="{{.}}">{{end}}{{end}}
-            <button type="submit" class="pill pill-primary">{{if and .Changes .Changes.Confirm}}{{.Changes.Confirm}}{{else}}Promote to prod{{end}}</button>
-          </form>
-        </div>
-      </div>
-      <a href="#close" class="modal-cancel">Cancel</a>
+<div class="page">
+  <header class="top">
+    {{if .Home}}<span class="brand">Bifrost</span>{{else}}<a href="/" class="brand">← Bifrost</a>{{end}}
+    <div class="top-right">
+      <span id="refreshed">refreshed just now</span>
+      <button id="theme-toggle" type="button" class="link-btn"><span class="to-dark">dark</span><span class="to-light">light</span></button>
     </div>
-  </div>
-  {{end}}
-
-  <div id="modal-rollback-{{.Name}}" class="modal">
-    <a href="#close" class="modal-backdrop" aria-label="Close"></a>
-    <div class="modal-panel">
-      <div class="modal-head">
-        <div class="modal-title">Roll back {{.Name}}</div>
-        <a href="#close" class="modal-x" aria-label="Close">✕</a>
-      </div>
-      <div class="modal-sub">Each environment reverts to its previous image.</div>
-      <div class="modal-rows">
-        {{template "rollback-row" dict "App" .Name "Label" "STAGING" "EnvKey" "staging" "Env" .Staging "CSRF" $csrf "Caveat" true}}
-        {{template "rollback-row" dict "App" .Name "Label" "PRODUCTION" "EnvKey" "prod" "Env" .Prod "CSRF" $csrf "Caveat" false}}
-      </div>
-      <a href="#close" class="modal-cancel">Cancel</a>
-    </div>
-  </div>
-{{end}}
-{{end}}
-
-{{/* promote-changes is what a promotion would ship (changesView), shown above
-     the confirm button: the PRs nobody has read first, each a link to the PR,
-     then a quiet count of the rest and the whole list folded away. Every title
-     and login here is text from GitHub and is only ever auto-escaped; every
-     URL was built server-side from owner, repo and number. */}}
-{{define "promote-changes"}}
-          <div class="changes">
-            {{- if .Unavailable}}
-            <div class="modal-note">The changes could not be read from GitHub.</div>
-            {{- else}}
-            {{- if .Unread}}
-            <div class="changes-head"><span class="dot dot-amb"></span>{{.UnreadHead}}</div>
-            <ul class="change-list">
-              {{- range .Unread}}
-              <li><a class="change-row" href="{{.URL}}" target="_blank" rel="noopener">
-                <span class="mono change-pr">#{{.PR}}</span>
-                <span class="change-main"><span class="change-title">{{.Title}}</span>{{if .Author}}<span class="change-author">{{.Author}}</span>{{end}}</span>
-                <span class="ext" aria-hidden="true">↗</span>
-              </a></li>
-              {{- end}}
-            </ul>
-            {{- end}}
-            {{- if .Summary}}
-            <div class="modal-note changes-summary">{{.Summary}}</div>
-            {{- end}}
-            {{- if .Truncated}}
-            <div class="modal-note changes-truncated">{{.Truncated}}</div>
-            {{- end}}
-            <details class="all-commits">
-              <summary>{{.AllLabel}}</summary>
-              <ul class="commit-list">
-                {{- range .Commits}}
-                <li>{{if .URL}}<a class="commit-row" href="{{.URL}}" target="_blank" rel="noopener">{{else}}<span class="commit-row">{{end}}
-                  <span class="mono commit-sha">{{.SHA}}</span>
-                  <span class="commit-text">{{if .PR}}<span class="mono commit-pr">#{{.PR}}</span> {{end}}{{.Title}}{{if .Mark}} <span class="env-badge {{if .Unread}}env-prod{{else}}env-stg{{end}}">{{.Mark}}</span>{{end}}</span>
-                {{if .URL}}</a>{{else}}</span>{{end}}</li>
-                {{- end}}
-              </ul>
-            </details>
-            {{- end}}
-          </div>
-{{end}}
-
-{{/* promote-note is the short line beside a Promote control: "21 to promote
-     · 1 unread". Only the unread half is allowed to stand out. */}}
-{{define "promote-note"}}{{with .Changes}}{{if .Note}}<span class="promote-note">{{.Note}}{{if .UnreadNote}} · <span class="unread-count">{{.UnreadNote}}</span>{{end}}</span>{{end}}{{end}}{{end}}
-
-{{/* rollback-row renders one env's current→previous revert. When no previous
-     image is known the button is disabled and the diff reads accordingly. The
-     staging row (Caveat) always carries the image-updater re-pin note. */}}
-{{define "rollback-row"}}
-<div class="modal-row">
-  <div class="micro">{{.Label}}</div>
-  {{if .Env.PrevImage}}
-  <div class="hash-diff"><span class="from">{{.Env.Tag}}</span><span class="arrow">→</span><span class="to">{{.Env.PrevSHA}}</span></div>
-  <div class="modal-note">currently {{.Env.Label}}{{if .Caveat}} · staging is pinned by image-updater — a rollback will be re-pinned to the newest build within minutes{{end}}</div>
-  <form method="POST" action="/services/{{.App}}/rollback" class="js-mutate" data-service="{{.App}}" data-env="{{.EnvKey}}" data-newtag="{{.Env.PrevSHA}}">
-    <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <input type="hidden" name="env" value="{{.EnvKey}}">
-    <input type="hidden" name="to_sha" value="{{.Env.PrevSHA}}">
-    <input type="hidden" name="expected_current_sha" value="{{.Env.SHA}}">
-    <button type="submit" class="pill pill-primary">Roll back {{.EnvKey}}</button>
-  </form>
-  {{else}}
-  <div class="hash-diff"><span class="from">{{or .Env.Tag "—"}}</span></div>
-  <div class="modal-note">no previous image known{{if .Caveat}} · staging is pinned by image-updater — a rollback will be re-pinned to the newest build within minutes{{end}}</div>
-  <button type="button" class="pill pill-primary" disabled>Roll back {{.EnvKey}}</button>
-  {{end}}
+  </header>
+  {{with .Flash}}<div class="flash{{if eq (printf "%s" .Kind) "error"}} flash-error{{end}}">{{.Msg}}</div>{{end}}
+  <div id="live">{{template "live" .}}</div>
 </div>
 {{end}}
+
+{{define "tag"}}{{if .CommitURL}}<a href="{{.CommitURL}}" target="_blank" rel="noopener">{{.Tag}}</a>{{else}}{{or .Tag "—"}}{{end}}{{end}}
+{{define "short"}}{{if .CommitURL}}<a href="{{.CommitURL}}" target="_blank" rel="noopener">{{.Short}}</a>{{else}}{{or .Short "—"}}{{end}}{{end}}
+
+{{/* pv-status is a preview's phase, step and error, shared by the home list
+     and the detail page. The error is operator-facing text that can carry a
+     URL: it is only ever auto-escaped text, never markup and never a link. */}}
+{{define "pv-status"}}{{if eq .Phase "failed"}}<span class="c-red">failed</span>{{else if or (eq .Phase "creating") (eq .Phase "busy") (eq .Phase "terminating")}}<span class="c-blu">{{.Phase}}</span>{{else}}{{.Phase}}{{end}}{{with .Step}} · {{.}}{{end}}{{with .Error}} — <span class="c-red">{{.}}</span>{{end}}{{end}}
 
 {{define "dashboard-js"}}
 <script>
 (function () {
-  var body = document.body;
-  var TAB = document.getElementById('tab-body');
+  var root = document.documentElement, body = document.body;
+  var LIVE = document.getElementById('live');
   var refreshURL = body.getAttribute('data-refresh') || '';
   var IDLE = 30000, ACTIVE = 4000, POLL = 3000, TIMEOUT = 5 * 60 * 1000;
   var mutating = false, refreshing = false, timer = null;
-  var lastOk = Date.now(), stale = false;
+  var lastOk = Date.now(), stale = false, opener = null;
 
   function fmtAgo(ms) {
     var s = Math.round(ms / 1000);
@@ -206,46 +63,60 @@
   }
   setInterval(tick, 1000);
 
-  // Theme toggle: flip the attribute, remember it in a cookie so the server
-  // paints the right theme on the next load, update the pill label.
-  document.addEventListener('click', function (e) {
-    var t = e.target.closest('#theme-toggle');
-    if (!t) return;
-    e.preventDefault();
-    var next = body.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-    body.setAttribute('data-theme', next);
+  // Theme: with no cookie the CSS follows prefers-color-scheme, so the toggle
+  // flips whichever theme is showing and remembers the choice.
+  document.getElementById('theme-toggle').addEventListener('click', function () {
+    var cur = root.getAttribute('data-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    var next = cur === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
     document.cookie = 'bifrost_theme=' + next + ';path=/;max-age=31536000;samesite=lax';
-    t.textContent = next === 'dark' ? '◐ dark' : '☀ light';
   });
 
+  // Dialogs are :target modals (href="#modal-…"), so they open without JS.
+  // Here: Escape closes one, opening moves focus into it, closing returns it.
   function modalOpen() { return location.hash.indexOf('#modal') === 0; }
-  function anyActive() { return TAB && (TAB.hasAttribute('data-active') || !!TAB.querySelector('[data-active]')); }
+  function closeModal() { location.hash = 'close'; }
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest('a[href^="#modal-"]');
+    if (a) opener = a;
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && modalOpen()) closeModal();
+  });
+  window.addEventListener('hashchange', function () {
+    if (modalOpen()) {
+      var m = document.getElementById(location.hash.slice(1));
+      var f = m && (m.querySelector('.panel input[type="text"]') || m.querySelector('.panel'));
+      if (f) f.focus();
+    } else if (opener) {
+      if (document.contains(opener)) opener.focus();
+      opener = null;
+    }
+  });
+
+  function anyActive() { return !!LIVE && !!LIVE.querySelector('[data-active]'); }
   function schedule(delay) { clearTimeout(timer); timer = setTimeout(refresh, delay); }
   function reloadClean() { location.replace(location.pathname + location.search); }
-  // closeModal clears the :target the same way the ✕ / Cancel links do.
-  function closeModal() { location.hash = 'close'; }
 
-  // showNotice drops a transient flash-styled banner just above the tab body.
-  // It lives outside #tab-body so the background refresh (which only rewrites
-  // #tab-body) leaves it in place; reloadClean replaces it with the server-side
-  // flash once the rollout settles.
+  // showNotice puts a transient banner above #live, which the refresh leaves
+  // alone; reloadClean replaces it with the server's flash.
   function showNotice(msg) {
-    if (!TAB || !TAB.parentNode) return;
     var n = document.getElementById('mutation-notice');
     if (!n) {
       n = document.createElement('div');
       n.id = 'mutation-notice';
-      n.className = 'flash flash-ok';
-      TAB.parentNode.insertBefore(n, TAB);
+      n.className = 'flash';
+      LIVE.parentNode.insertBefore(n, LIVE);
     }
     n.textContent = msg;
   }
 
-  // Background refresh: re-render the active tab's body in place, preserving
-  // which app rows the user has expanded. Paused while a mutation is running,
-  // a modal is open, or the tab is hidden.
+  // Background refresh re-renders #live in place, keeping expanded rows open.
+  // Paused while a mutation is in flight, a dialog is open (they live inside
+  // #live), or the tab is hidden. An expired session redirects to the login
+  // page, which fetch follows, so a redirected response reloads the page.
   function refresh() {
-    if (!refreshURL || !TAB) return;
+    if (!refreshURL || !LIVE) return;
     if (mutating || document.hidden || refreshing || modalOpen()) { schedule(IDLE); return; }
     refreshing = true;
     fetch(refreshURL, { headers: { 'Accept': 'text/html' } })
@@ -257,10 +128,13 @@
       .then(function (html) {
         if (html === null || mutating || modalOpen()) return;
         stale = false; lastOk = Date.now(); tick();
-        var open = [];
-        TAB.querySelectorAll('.exp-toggle:checked').forEach(function (c) { open.push(c.id); });
-        TAB.innerHTML = html;
-        open.forEach(function (id) { var c = document.getElementById(id); if (c) c.checked = true; });
+        var open = [], act = document.activeElement;
+        var focusKey = act && LIVE.contains(act) && act.matches('summary') ? act.parentNode.getAttribute('data-key') : null;
+        LIVE.querySelectorAll('details[open][data-key]').forEach(function (d) { open.push(d.getAttribute('data-key')); });
+        LIVE.innerHTML = html;
+        function row(k) { return LIVE.querySelector('details[data-key="' + CSS.escape(k) + '"]'); }
+        open.forEach(function (k) { var d = row(k); if (d) d.open = true; });
+        if (focusKey && row(focusKey)) row(focusKey).querySelector('summary').focus();
       })
       .catch(function () { stale = true; tick(); })
       .finally(function () { refreshing = false; schedule(anyActive() ? ACTIVE : IDLE); });
@@ -268,15 +142,15 @@
   schedule(anyActive() ? ACTIVE : IDLE);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) schedule(0); });
 
-  // Promote / rollback: intercept the modal confirm form, POST via fetch, then
-  // poll until the target environment reports the new tag. Without JS the plain
-  // form POST still works and redirects with a flash.
+  // Promote / rollback: these read the CSRF token as a form field, so they are
+  // real <form> POSTs that work without JS; here they are upgraded to fetch,
+  // then poll until the target environment reports the new tag.
   document.addEventListener('submit', function (e) {
     var form = e.target.closest('form.js-mutate');
     if (!form) return;
     e.preventDefault();
     mutating = true;
-    var svc = form.dataset.service, env = form.dataset.env;
+    var svc = form.dataset.service;
     var promoting = form.action.indexOf('/promote') !== -1;
     var btn = form.querySelector('button[type="submit"]');
     if (btn) { btn.disabled = true; btn.textContent = 'Working…'; }
@@ -288,8 +162,6 @@
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (!res.ok) { reloadClean(); return; }
-        // Success: unpause the background refresh, close the modal, and show a
-        // transient deploying notice while polling for the rollout to land.
         mutating = false;
         closeModal();
         showNotice(promoting
@@ -316,31 +188,18 @@
       .catch(again);
   }
 
-  // --- previews: create / tear down -------------------------------------------
-  //
-  // Two CSRF conventions live in this app and these are the other one. Promote
-  // and rollback above read r.FormValue("csrf"), which is why they are real
-  // <form> POSTs with a hidden input that the JS merely upgrades to fetch. The
-  // preview endpoints instead read an X-CSRF-Token HEADER (verifyMutationCSRF
-  // in internal/web/previews_mutate.go) and take a JSON body — and teardown is
-  // a DELETE, a method HTML forms cannot issue at all. So both controls MUST
-  // go through fetch(); there is no no-JS fallback to degrade to.
-  //
-  // Every listener here is delegated off document rather than bound to the
-  // controls at load. The create form and every teardown modal are rendered
-  // inside #tab-body, which refresh() replaces wholesale on every poll, so
-  // anything bound per-element would stop working after the first swap.
-
-  // previewError writes (or clears) the message slot inside one modal panel.
+  // Previews: the other CSRF convention. The preview endpoints read an
+  // X-CSRF-Token header (verifyMutationCSRF) and take JSON, and teardown is a
+  // DELETE, so both controls go through fetch(); there is no no-JS fallback.
+  // Listeners are delegated off document because #live is replaced on every
+  // refresh.
   function previewError(scope, msg) {
     var el = scope && scope.querySelector('.js-preview-error');
     if (el) el.textContent = msg;
   }
 
-  // previewFailure turns a non-202 into what to tell the user. The server owns
-  // the wording for 400 (branch/ttl validation) and 409 (the tag is busy), so
-  // its {"error": …} is surfaced VERBATIM rather than flattened into a generic
-  // failure. The per-status fallbacks only cover a body we could not read.
+  // The server owns the wording for 400 and 409, so its {"error": …} is shown
+  // verbatim; the fallbacks only cover a body that could not be read.
   function previewFailure(status, body) {
     if (body && body.error) return body.error;
     if (status === 409) return 'That preview is busy — wait for the current operation to finish.';
@@ -350,13 +209,11 @@
     return 'Request failed (HTTP ' + status + ').';
   }
 
-  // previewMutate runs one preview mutation and reports honestly: 202 hands
-  // the decoded body to onOK, anything else leaves the modal open with the
-  // server's own message in it, so nothing is silently swallowed. It holds the
-  // `mutating` pause for the duration, as promote/rollback do, so a background
-  // swap cannot pull the modal out from under an in-flight request.
+  // previewMutate holds the `mutating` pause for the request, so a refresh
+  // cannot swap the dialog out from under it, and leaves the dialog open with
+  // the server's message on anything but a 202.
   function previewMutate(method, url, payload, btn, onOK) {
-    var scope = btn.closest('.modal-panel');
+    var scope = btn.closest('.panel');
     var label = btn.textContent;
     previewError(scope, '');
     btn.disabled = true;
@@ -376,9 +233,6 @@
     }
     fetch(url, opts)
       .then(function (r) {
-        // An expired session redirects to /auth/login, which fetch follows to
-        // a 200 HTML page — reload into it, exactly as refresh() does, rather
-        // than reporting a nonsensical "failed (HTTP 200)".
         if (r.redirected) { location.reload(); return null; }
         return r.json().catch(function () { return null; }).then(function (body) { return { status: r.status, body: body }; });
       })
@@ -401,19 +255,14 @@
     if (!btn) return;
     var branch = (form.elements.branch.value || '').trim();
     var ttl = (form.elements.ttl.value || '').trim();
-    // ttl and autoUpdate are OMITTED entirely when unset rather than sent
-    // empty/false: the API reads an absent ttl as "never expires" (and "" is
-    // not a parseable duration), and an absent autoUpdate as opted out.
+    // ttl and autoUpdate are omitted when unset: the API reads an absent ttl
+    // as "never expires" and an absent autoUpdate as off.
     var payload = { branch: branch };
     if (ttl) payload.ttl = ttl;
     if (form.elements.autoUpdate.checked) payload.autoUpdate = true;
     previewMutate('POST', '/api/previews', payload, btn, function (res) {
       form.reset();
       closeModal();
-      // The tag exists the moment the 202 lands, but the namespace behind it
-      // does not yet — the create shows up as a busy row first and turns into
-      // "creating" once Up reaches EnsureNamespace, so the copy promises the
-      // work, not the phase.
       showNotice('Creating preview ' + (res.tag || branch) + ' from ' + branch + '…');
       schedule(0);
     });

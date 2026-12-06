@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bifrost — redesign mock</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+:root {
+  --bg: #f7f5f1; --ink: #1c1a17; --mut: #8a827a; --faint: #b5aca0;
+  --line: rgba(30,26,20,.14); --line2: rgba(30,26,20,.07); --panel: rgba(30,26,20,.035);
+  --red: oklch(0.55 0.16 25); --amb: oklch(0.55 0.16 80); --blu: oklch(0.55 0.16 250); --grn: oklch(0.52 0.14 155);
+  --stage: #e9e5dd;
+}
+:root[data-theme="dark"] {
+  --bg: #171512; --ink: #ddd7cc; --mut: #9a9284; --faint: #655f53;
+  --line: rgba(236,231,221,.16); --line2: rgba(236,231,221,.07); --panel: rgba(236,231,221,.04);
+  --red: oklch(0.70 0.14 25); --amb: oklch(0.76 0.12 85); --blu: oklch(0.72 0.12 250); --grn: oklch(0.70 0.12 155);
+  --stage: #0e0d0b;
+}
+body { margin: 0; background: var(--stage); color: var(--ink); font-family: 'Space Grotesk', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; }
+.mono { font-family: 'IBM Plex Mono', monospace; }
+
+/* mock chrome — not part of the design */
+.mockbar { display: flex; gap: 10px; align-items: center; justify-content: center; padding: 10px; font-size: 12px; color: var(--mut); border-bottom: 1px dashed var(--line); }
+.mockbar button { border: 1px solid var(--line); background: none; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+.mockbar button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.frame { container-type: inline-size; margin: 20px auto; max-width: 980px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; transition: max-width .2s; }
+.frame.phone { max-width: 390px; }
+
+/* --- the design ---------------------------------------------------------- */
+.page { padding: 28px 32px 40px; }
+.top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 30px; }
+.brand { font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
+.top-right { display: flex; gap: 16px; align-items: baseline; font-size: 12px; color: var(--mut); }
+.link-btn { background: none; border: 0; padding: 0; cursor: pointer; color: var(--mut); font-size: 12px; }
+.link-btn:hover, .quiet-link:hover { color: var(--ink); }
+
+.sec-head { display: flex; justify-content: space-between; align-items: center; margin: 0 0 6px; min-height: 30px; }
+.sec-label { font-size: 11px; letter-spacing: .14em; font-weight: 600; color: var(--mut); }
+section + section { margin-top: 38px; }
+
+.row { border-top: 1px solid var(--line2); }
+.row:last-child { border-bottom: 1px solid var(--line2); }
+.row > summary { list-style: none; cursor: pointer; }
+.row > summary::-webkit-details-marker { display: none; }
+.line { display: grid; grid-template-columns: 170px 190px 1fr auto; gap: 16px; align-items: center; padding: 13px 0; min-height: 52px; }
+.name { font-weight: 600; font-size: 15px; }
+.ver { font-family: 'IBM Plex Mono', monospace; font-size: 13px; white-space: nowrap; }
+.ver .arrow { color: var(--faint); margin: 0 6px; }
+.ver .old { color: var(--mut); }
+.note { font-size: 13px; color: var(--mut); }
+.note b { font-weight: 600; }
+.amb { color: var(--amb); } .red { color: var(--red); } .blu { color: var(--blu); }
+.quiet .name { font-weight: 500; }
+.quiet .ver, .quiet .note { color: var(--faint); }
+.act { justify-self: end; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; border-radius: 8px; padding: 8px 16px; border: 1px solid var(--ink); background: var(--ink); color: var(--bg); cursor: pointer; white-space: nowrap; }
+.btn.ghost { background: none; color: var(--ink); border-color: var(--line); font-weight: 500; }
+.btn.danger { background: none; color: var(--red); border-color: var(--red); }
+.btn.small { padding: 6px 12px; font-size: 12px; }
+
+.more { padding: 4px 0 18px 0; display: grid; grid-template-columns: 170px 1fr; gap: 6px 16px; font-size: 13px; color: var(--mut); }
+.more dt { color: var(--faint); font-size: 11px; letter-spacing: .12em; padding-top: 2px; }
+.more dd { margin: 0; }
+.more a { text-decoration: underline dotted var(--faint); text-underline-offset: 3px; }
+.more .acts { grid-column: 2; margin-top: 8px; display: flex; gap: 8px; }
+
+.pv-line { grid-template-columns: 170px 1fr auto auto; }
+.pv-links { display: flex; gap: 14px; font-size: 13px; }
+.pv-links a { text-decoration: underline dotted var(--faint); text-underline-offset: 3px; }
+.empty { padding: 16px 0; color: var(--faint); font-size: 13px; border-top: 1px solid var(--line2); border-bottom: 1px solid var(--line2); }
+
+.foot { margin-top: 40px; display: flex; justify-content: space-between; font-size: 13px; color: var(--mut); }
+.quiet-link { color: var(--mut); }
+
+@container (max-width: 640px) {
+  .page { padding: 20px 18px 32px; }
+  .line, .pv-line { grid-template-columns: 1fr auto; gap: 4px 12px; padding: 14px 0; }
+  .line .name { grid-column: 1; }
+  .line .ver { grid-column: 1; grid-row: 2; }
+  .line .note { grid-column: 1; grid-row: 3; }
+  .line .act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
+  .quiet .line { grid-template-columns: 1fr auto; }
+  .quiet .line .ver { grid-column: 2; grid-row: 1; }
+  .quiet .line .note { display: none; }
+  .pv-line .pv-links { grid-column: 1; grid-row: 3; }
+  .more { grid-template-columns: 1fr; gap: 2px; }
+  .more dt { margin-top: 8px; }
+  .more .acts { grid-column: 1; }
+}
+
+/* modal */
+.modal { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.45); padding: 16px; z-index: 5; }
+.modal.open { display: flex; }
+.panel { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; width: 100%; max-width: 440px; padding: 22px; }
+.panel h2 { margin: 0 0 4px; font-size: 18px; }
+.panel .diff { font-family: 'IBM Plex Mono', monospace; font-size: 14px; margin: 14px 0 16px; }
+.panel ul { list-style: none; margin: 0 0 6px; padding: 0; border-top: 1px solid var(--line2); }
+.panel li { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line2); font-size: 13px; }
+.panel li .pr { font-family: 'IBM Plex Mono', monospace; color: var(--mut); }
+.panel .sub { font-size: 12px; color: var(--mut); margin: 10px 0 18px; }
+.panel .btns { display: flex; gap: 8px; justify-content: flex-end; }
+.field { display: block; margin: 14px 0; font-size: 12px; color: var(--mut); }
+.field input[type=text] { display: block; width: 100%; margin-top: 5px; padding: 9px 10px; font: 14px 'IBM Plex Mono', monospace; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 13px; margin: 14px 0 20px; }
+</style>
+</head>
+<body>
+
+<div class="mockbar">
+  mock controls (not part of the design):
+  <button id="w-desk" class="on">Desktop</button>
+  <button id="w-phone">Phone</button>
+</div>
+
+<div class="frame" id="frame">
+<div class="page">
+
+  <div class="top">
+    <div class="brand">Bifrost</div>
+    <div class="top-right">
+      <span>refreshed 4s ago</span>
+      <button class="link-btn" id="theme">dark</button>
+    </div>
+  </div>
+
+  <section>
+    <div class="sec-head"><span class="sec-label">DEPLOYS</span></div>
+
+    <details class="row">
+      <summary><div class="line">
+        <span class="name">haruspex</span>
+        <span class="ver"><span class="old">9f8e7d6</span><span class="arrow">→</span>a1b2c3d</span>
+        <span class="note">3 changes · <b class="amb">1 unread</b></span>
+        <span class="act"><button class="btn" data-open="m-promote">Promote</button></span>
+      </div></summary>
+      <dl class="more">
+        <dt>STAGING</dt><dd><a href="#">a1b2c3d</a> · healthy · <a href="#">open ↗</a></dd>
+        <dt>PROD</dt><dd><a href="#">9f8e7d6</a> · healthy · <a href="#">open ↗</a></dd>
+        <dt>BUILD</dt><dd><a href="#">a1b2c3d succeeded 12m ago</a></dd>
+        <dt>JOBS</dt><dd><a href="#">2 scheduled, all ok</a></dd>
+        <div class="acts"><button class="btn ghost small">Roll back…</button><a class="btn ghost small" href="#">Repo ↗</a></div>
+      </dl>
+    </details>
+
+    <details class="row">
+      <summary><div class="line">
+        <span class="name">footstrike-api</span>
+        <span class="ver">4c5d6e7</span>
+        <span class="note"><b class="red">prod crash-looping</b> · 2 of 2 pods</span>
+        <span class="act"><button class="btn danger">Roll back</button></span>
+      </div></summary>
+      <dl class="more">
+        <dt>STAGING</dt><dd><a href="#">4c5d6e7</a> · healthy</dd>
+        <dt>PROD</dt><dd><a href="#">4c5d6e7</a> · CrashLoopBackOff · previous 77aa001</dd>
+        <dt>BUILD</dt><dd><a href="#">4c5d6e7 succeeded 1h ago</a></dd>
+        <div class="acts"><a class="btn ghost small" href="#">Repo ↗</a></div>
+      </dl>
+    </details>
+
+    <details class="row">
+      <summary><div class="line">
+        <span class="name">bifrost</span>
+        <span class="ver"><span class="old">e03d1aa</span><span class="arrow">→</span>5b7c9d0</span>
+        <span class="note"><span class="blu">deploying to staging…</span></span>
+        <span class="act"></span>
+      </div></summary>
+      <dl class="more"><dt>BUILD</dt><dd><a href="#">5b7c9d0 succeeded 2m ago</a></dd></dl>
+    </details>
+
+    <details class="row quiet">
+      <summary><div class="line">
+        <span class="name">identity</span><span class="ver">9e1f002</span><span class="note">in sync</span><span class="act"></span>
+      </div></summary>
+      <dl class="more">
+        <dt>STAGING</dt><dd><a href="#">9e1f002</a> · healthy · <a href="#">open ↗</a></dd>
+        <dt>PROD</dt><dd><a href="#">9e1f002</a> · healthy · <a href="#">open ↗</a></dd>
+        <div class="acts"><button class="btn ghost small">Roll back…</button><a class="btn ghost small" href="#">Repo ↗</a></div>
+      </dl>
+    </details>
+    <details class="row quiet"><summary><div class="line"><span class="name">comms</span><span class="ver">03bc7a1</span><span class="note">in sync</span><span class="act"></span></div></summary></details>
+    <details class="row quiet"><summary><div class="line"><span class="name">sensibility</span><span class="ver">c41e9b2</span><span class="note">in sync</span><span class="act"></span></div></summary></details>
+    <details class="row quiet"><summary><div class="line"><span class="name">footstrike-dashboard</span><span class="ver">8d2f6a4</span><span class="note">in sync</span><span class="act"></span></div></summary></details>
+    <details class="row quiet"><summary><div class="line"><span class="name">gray</span><span class="ver">1f0a3c8</span><span class="note">in sync</span><span class="act"></span></div></summary></details>
+  </section>
+
+  <section>
+    <div class="sec-head">
+      <span class="sec-label">PREVIEWS</span>
+      <button class="btn ghost small" data-open="m-new">New preview</button>
+    </div>
+    <div class="row"><div class="line pv-line">
+      <span class="name mono" style="font-size:14px">fix-login</span>
+      <span class="note">ready · 2h old · expires in 6h · auto-updates</span>
+      <span class="pv-links"><a href="#">api ↗</a><a href="#">web ↗</a></span>
+      <span class="act"><button class="btn ghost small">Tear down</button></span>
+    </div></div>
+    <div class="row"><div class="line pv-line">
+      <span class="name mono" style="font-size:14px">new-charts</span>
+      <span class="note"><span class="blu">creating</span> · building footstrike-dashboard (1/2) · 47s</span>
+      <span class="pv-links"></span>
+      <span class="act"></span>
+    </div></div>
+  </section>
+
+  <div class="foot">
+    <a href="#" class="quiet-link">Jobs · <span class="red">1 failed</span> →</a>
+    <a href="#" class="quiet-link">Sign out</a>
+  </div>
+
+</div>
+</div>
+
+<div class="modal" id="m-promote"><div class="panel">
+  <h2>Promote haruspex</h2>
+  <div class="diff"><span style="color:var(--mut)">9f8e7d6</span> <span style="color:var(--faint)">→</span> a1b2c3d</div>
+  <ul>
+    <li><span class="pr">#318</span><span>Add announcement preview <span class="amb">· unread</span></span></li>
+    <li><span class="pr">#316</span><span>Bump pgx to 5.9</span></li>
+    <li><span class="pr">#315</span><span>Publish to Pub/Sub over plain HTTPS</span></li>
+  </ul>
+  <div class="sub">Promoting marks #318 as read.</div>
+  <div class="btns"><button class="btn ghost" data-close>Cancel</button><button class="btn" data-close>Promote to prod</button></div>
+</div></div>
+
+<div class="modal" id="m-new"><div class="panel">
+  <h2>New preview</h2>
+  <label class="field">Branch<input type="text" placeholder="my-branch"></label>
+  <label class="field">Expires after (optional)<input type="text" placeholder="8h"></label>
+  <label class="check"><input type="checkbox"> Redeploy when the branch moves</label>
+  <div class="btns"><button class="btn ghost" data-close>Cancel</button><button class="btn" data-close>Create preview</button></div>
+</div></div>
+
+<script>
+var root = document.documentElement, tbtn = document.getElementById('theme');
+function setTheme(t) { root.setAttribute('data-theme', t); tbtn.textContent = t === 'dark' ? 'light' : 'dark'; }
+setTheme(matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+tbtn.onclick = function () { setTheme(root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'); };
+var frame = document.getElementById('frame'), d = document.getElementById('w-desk'), p = document.getElementById('w-phone');
+d.onclick = function () { frame.classList.remove('phone'); d.classList.add('on'); p.classList.remove('on'); };
+p.onclick = function () { frame.classList.add('phone'); p.classList.add('on'); d.classList.remove('on'); };
+document.addEventListener('click', function (e) {
+  var o = e.target.closest('[data-open]');
+  if (o) { e.preventDefault(); document.getElementById(o.getAttribute('data-open')).classList.add('open'); return; }
+  if (e.target.closest('[data-close]') || e.target.classList.contains('modal')) { document.querySelectorAll('.modal.open').forEach(function (m) { m.classList.remove('open'); }); }
+});
+</script>
+</body>
+</html>
