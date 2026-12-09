@@ -25,6 +25,7 @@ import (
 type previewAPI interface {
 	List(ctx context.Context) ([]previewapi.Record, error)
 	Get(ctx context.Context, tag string) (*previewapi.Record, error)
+	PageURL(tag string) string
 	Create(ctx context.Context, req previewapi.CreateRequest) (*previewapi.Record, error)
 	Delete(ctx context.Context, tag string) error
 }
@@ -42,10 +43,12 @@ var _ previewAPI = (*previewclient.Client)(nil)
 // — while status and promote must keep working with bifrost down.
 
 const (
-	previewUsage     = "Usage: bif preview <list|up|down> ..."
+	previewUsage     = "Usage: bif preview <list|ls|up|down|open|info> ..."
 	previewListUsage = "Usage: bif preview list"
 	previewUpUsage   = "Usage: bif preview up <branch> [--ttl <duration>] [--no-wait] [--auto-update]"
 	previewDownUsage = "Usage: bif preview down <tag> [-y/--yes]"
+	previewOpenUsage = "Usage: bif preview open <tag> [app]"
+	previewInfoUsage = "Usage: bif preview info <tag>"
 )
 
 // dialPreview builds the real client. It lives here rather than beside
@@ -66,15 +69,17 @@ func previewCmd(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 1
 	}
 	switch sub := args[0]; sub {
-	case "list":
+	case "list", "ls":
 		return previewListCmd(ctx, args[1:], stdout, stderr, tty, dial)
+	case "open", "info":
+		return previewDetailCmd(ctx, sub, args[1:], stdout, stderr, tty, dial)
 	case "down":
 		return previewDownCmd(ctx, args[1:], stdin, stdout, stderr, tty, dial)
 	case "up":
 		return previewUpCmd(ctx, args[1:], stdout, stderr, tty, dial, defaultPreviewEnv(stdout))
 	default:
 		outf(stdout, "Unknown preview subcommand: %s\n", sub)
-		outln(stdout, "Available subcommands: list, up, down")
+		outln(stdout, previewUsage)
 		return 1
 	}
 }
@@ -374,7 +379,7 @@ func previewUpCmd(ctx context.Context, args []string, stdout, stderr io.Writer, 
 
 // lookupPreview fetches one record, reporting a missing one as (nil, nil).
 //
-// This is the tolerant reading of a 404, and it belongs to `up` alone. bifrost
+// This is the tolerant reading of a 404 used by `up`. bifrost
 // answers POST /api/previews with a 202 well before the namespace exists, so
 // for `up`'s pre-POST lookup and for every poll, "not found" means "not
 // created yet" and is waited through. `down` keeps treating the identical
@@ -762,7 +767,12 @@ func formatTTLRemaining(expiresAt, now time.Time) string {
 	if remaining <= 0 {
 		return "expired"
 	}
-	totalMinutes := int(remaining / time.Minute)
+	return formatPreviewDuration(remaining)
+}
+
+// formatPreviewDuration gives preview ages and remaining lifetimes the same units.
+func formatPreviewDuration(d time.Duration) string {
+	totalMinutes := int(d / time.Minute)
 	if totalMinutes < 1 {
 		return "<1m"
 	}

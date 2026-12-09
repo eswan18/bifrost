@@ -40,16 +40,15 @@ func dialing(list func(ctx context.Context) ([]previewapi.Record, error)) func()
 	return func() previewAPI { return stubPreview{list: list} }
 }
 
-// noNetwork is the connection every completion position except `preview down
-// <tag>` must be driven with: reaching for it at all is the failure.
+// noNetwork asserts that a completion position only needs local information.
 //
-// It reports through t rather than panicking, because previewTags recovers
+// It reports through t rather than panicking, because previewNames recovers
 // panics on purpose — a panicking dial would be swallowed by the very code
 // under test and the assertion would pass by accident.
 func noNetwork(t *testing.T) func() previewAPI {
 	t.Helper()
 	return func() previewAPI {
-		t.Errorf("completion dialled bifrost outside `preview down <tag>`")
+		t.Errorf("completion unexpectedly dialled bifrost")
 		return stubPreview{list: func(context.Context) ([]previewapi.Record, error) { return nil, nil }}
 	}
 }
@@ -129,12 +128,12 @@ func TestCompletePositions(t *testing.T) {
 		{
 			name:  "bare bif offers the visible commands",
 			words: []string{""},
-			want:  []string{"status", "promote", "preview", "completion"},
+			want:  []string{"status", "promote", "preview", "prev", "completion"},
 		},
 		{
 			name:  "a prefix narrows the command list",
 			words: []string{"pr"},
-			want:  []string{"promote", "preview"},
+			want:  []string{"promote", "preview", "prev"},
 		},
 		{
 			name:  "status offers the fleet and its flags",
@@ -159,7 +158,12 @@ func TestCompletePositions(t *testing.T) {
 		{
 			name:  "preview offers its subcommands",
 			words: []string{"preview", ""},
-			want:  []string{"list", "up", "down"},
+			want:  []string{"list", "ls", "up", "down", "open", "info"},
+		},
+		{
+			name:  "prev alias offers the same subcommands",
+			words: []string{"prev", ""},
+			want:  []string{"list", "ls", "up", "down", "open", "info"},
 		},
 		{
 			name:  "preview up offers its flags",
@@ -302,7 +306,27 @@ func TestCompleteOmitsFlagsAlreadyGiven(t *testing.T) {
 	}
 }
 
-// ---- the one networked position -----------------------------------------
+// ---- live preview completions -------------------------------------------
+
+func TestCompletePreviewDetails(t *testing.T) {
+	dial := dialing(func(context.Context) ([]previewapi.Record, error) {
+		return []previewapi.Record{{Tag: "test-feature"}, {Tag: "other"}}, nil
+	})
+	for _, sub := range []string{"info", "open"} {
+		if got := complete(t, dial, "prev", sub, "test"); !equal(got, []string{"test-feature"}) {
+			t.Errorf("prev %s tag candidates = %v", sub, got)
+		}
+	}
+	f := newFakeBifrost(t, jsonHandler(200, `{"tag":"test-feature","apps":["api","web","worker"]}`))
+	if got := complete(t, f.dial(), "prev", "open", "test-feature", "w"); !equal(got, []string{"web", "worker"}) {
+		t.Errorf("open app candidates = %v", got)
+	}
+	for _, words := range [][]string{{"prev", "ls", ""}, {"prev", "info", "test-feature", ""}, {"preview", "open", "test-feature", "web", ""}, {"prev", "open", "-"}} {
+		if got := complete(t, noNetwork(t), words...); len(got) > 0 {
+			t.Errorf("unexpected candidates for %q: %v", words, got)
+		}
+	}
+}
 
 func TestCompletePreviewDownTags(t *testing.T) {
 	dial := dialing(func(context.Context) ([]previewapi.Record, error) {
@@ -426,7 +450,7 @@ func TestCompleteIsHidden(t *testing.T) {
 	// listing the unknown-command path prints.
 	var stdout, stderr bytes.Buffer
 	run(context.Background(), []string{"stauts"}, strings.NewReader(""), &stdout, &stderr, noCluster, unreachableBuilds, unreachableDigests, unreachableCommits, noPreview)
-	if !strings.Contains(stdout.String(), "Available commands: status, promote, preview, completion") {
+	if !strings.Contains(stdout.String(), "Available commands: status, promote, preview, prev, completion") {
 		t.Errorf("completion is missing from the command listing:\n%s", stdout.String())
 	}
 

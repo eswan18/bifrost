@@ -17,9 +17,22 @@ previewable; nothing else in bifrost's Go code changes.
 
 ```
 bif preview list                     # table of preview environments
+bif prev ls                          # short form of bif preview list
+bif preview open <tag> [app]         # launch a preview in the default browser
+bif preview info <tag>               # show one preview's status and URLs
 bif preview up <branch> [--no-wait]  # create/update, poll to ready, print URLs
 bif preview down <tag> [-y/--yes]    # tear down (confirms unless -y)
 ```
+
+`bif prev` accepts every `bif preview` subcommand. `open` goes directly to
+the app when the preview has one member. With several members it opens the
+Bifrost page with links to all of them. To go straight to one app, use e.g.
+`bif prev open my-feature footstrike-dashboard`.
+
+`info` shows the namespace creation time and age, expiry, auto-update setting,
+and each app's URL and last successful built commit when available. Rerunning
+`up` on an existing preview keeps its creation time. During a build or after a
+failure, look at the phase, step and error at the top of the output.
 
 ## Where it runs
 

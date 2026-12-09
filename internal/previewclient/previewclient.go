@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -376,13 +377,18 @@ func (c *Client) List(ctx context.Context) ([]previewapi.Record, error) {
 // A *NotFoundError here means bifrost has no namespace behind the tag, which
 // is NOT the same as "no such preview" — see NotFoundError. `bif preview up`
 // reads it as "not created yet" both before the POST and throughout the poll
-// loop; nothing else calls this.
+// loop.
 func (c *Client) Get(ctx context.Context, tag string) (*previewapi.Record, error) {
 	var rec previewapi.Record
-	if err := c.do(ctx, http.MethodGet, "/api/previews/"+tag, nil, &rec); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/previews/"+url.PathEscape(tag), nil, &rec); err != nil {
 		return nil, err
 	}
 	return &rec, nil
+}
+
+// PageURL returns the browser detail page on the same Bifrost instance as the API.
+func (c *Client) PageURL(tag string) string {
+	return c.BaseURL + "/previews/" + url.PathEscape(tag)
 }
 
 // Create asks bifrost to create or update the preview for a branch.

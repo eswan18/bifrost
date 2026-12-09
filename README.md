@@ -77,6 +77,9 @@ everything else a preview app talks to resolves cross-namespace to shared
 staging.
 
     bif preview list                     # table of preview environments
+    bif prev ls                          # short form of bif preview list
+    bif preview open <tag> [app]         # open the preview in your browser
+    bif preview info <tag>               # status, timestamps, URLs and built commits
     bif preview up <branch> [--no-wait]  # create/update, poll to ready, print URLs
     bif preview down <tag> [-y/--yes]    # tear down (confirms unless -y)
 
@@ -226,6 +229,9 @@ longer exists in any repo — remove it.
     bif promote <app> -y     # promote without the prompt
     bif promote <app> --commits  # also list every commit being promoted
     bif preview list         # table of preview environments
+    bif prev ls              # prev and ls are aliases for preview and list
+    bif preview open <tag> [app]  # open an app or the multi-app preview page
+    bif preview info <tag>   # show diagnostics for one preview
     bif preview up <branch>  # create/update, show progress, print URLs
     bif preview down <tag>   # tear down (confirms unless -y/--yes)
     bif completion zsh|bash  # print the tab-completion shim (see below)
@@ -237,8 +243,11 @@ promotes everything). Every name is validated up front, so a typo in the third
 argument fails before the first cluster read, and — for `promote` — before
 anything could have been written.
 
-`preview` takes `--ttl <duration>`, `--auto-update` and `--no-wait`; see
-`docs/preview-environments.md`.
+Use `prev` in place of `preview` with any subcommand. `open` launches the
+only app in a single-app preview. For a multi-app preview it opens the Bifrost
+page listing the apps, or you can name an app to go straight there.
+`preview up` takes `--ttl <duration>`, `--auto-update` and `--no-wait`.
+See `docs/preview-environments.md`.
 
 Exit codes are a contract: `status` exits **1** only when a service is
 definitely out of sync, whatever the verbosity. Mid-deploy, missing
@@ -274,20 +283,17 @@ directory your shell already looks in:
 
 What completes: the commands, service names for `status` and `promote` — minus
 the ones already on the line, since both commands dedupe what you give them —
-`preview`'s subcommands, each command's flags, and the live preview tags for
-`bif preview down`.
+`preview`'s subcommands, each command's flags, live tags for `preview down`,
+`open` and `info`, and the optional app name for `preview open`.
 
 The shims themselves know nothing: they hand the words you have typed to a
 hidden `bif __complete` and print what comes back, so the candidates are always
 the installed binary's own answer. A generated script with the fleet baked into
 it would keep offering a service that had since been renamed.
 
-`bif preview down <tag>` is the one completion that reaches the network — those
-tags are branch-derived and not worth typing from memory. It is bounded at
-400ms and fails to **nothing**: a slow bifrost, an expired `gcloud` login or no
-network at all give you an empty completion, never an error where a candidate
-should be. Warm, it measures 90-140ms end to end. No other position makes any
-call at all: the fleet comes from the registry compiled into the binary.
+Live tag and app completions each make one request with a 400ms deadline.
+If Bifrost is slow or unreachable, or your `gcloud` login has expired, the
+shell gets an empty completion. All other positions use local data.
 
 ### The preview API token cache
 
