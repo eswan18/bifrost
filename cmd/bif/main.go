@@ -71,6 +71,9 @@ Usage:
     bif promote <app> -y     # Promote without confirmation
     bif promote <app> --commits  # Also list every commit being promoted
     bif preview list                      # Table of preview environments, TTL remaining
+    bif prev ls                           # Short for bif preview list (prev works with every subcommand)
+    bif preview open <tag> [app]          # Open a preview in your browser
+    bif preview info <tag>                # Show status, timestamps, app URLs and built commits
     bif preview up <branch>               # Create/update, show live progress, print URLs
     bif preview up <branch> --ttl 8h      # Same, but auto-expire after 8h
     bif preview up <branch> --no-wait     # Fire and return the tag
@@ -126,7 +129,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		// promote's one third party is GitHub, and only as decoration on a
 		// decision already made from the cluster — see promoteCmd.
 		return promoteCmd(ctx, args[1:], stdin, stdout, stderr, defaultSpinEnv(stderr), connect, connectCommits)
-	case "preview":
+	case "preview", "prev":
 		return previewCmd(ctx, args[1:], stdin, stdout, stderr, defaultSpinEnv(stderr), connectPreview)
 	case "completion":
 		return completionCmd(args[1:], stdout)
@@ -135,12 +138,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		// prints call this, nothing else does, and so it is absent from the
 		// usage above and from the listing below. It gets the preview
 		// connection because `bif preview down <TAB>` completes live tags;
-		// see previewTags for the deadline and the silence that keeps that
+		// see previewNames for the deadline and the silence that keeps that
 		// from ever costing the shell anything.
 		return completeCmd(ctx, args[1:], stdout, connectPreview)
 	default:
 		outf(stdout, "Unknown command: %s\n", cmd)
-		outln(stdout, "Available commands: status, promote, preview, completion")
+		outf(stdout, "Available commands: %s\n", strings.Join(topLevelCommands, ", "))
 		return 1
 	}
 }

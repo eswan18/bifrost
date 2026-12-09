@@ -89,7 +89,7 @@ func TestDispatch(t *testing.T) {
 			name:     "preview with no subcommand prints its usage without connecting",
 			args:     []string{"preview"},
 			wantCode: 1,
-			wantOut:  []string{"Usage: bif preview <list|up|down> ..."},
+			wantOut:  []string{previewUsage},
 		},
 		{
 			// Rejected on argv alone (the equals form of --ttl is not parsed —
@@ -101,16 +101,28 @@ func TestDispatch(t *testing.T) {
 			wantOut:  []string{previewUpUsage},
 		},
 		{
+			name:     "prev open requires a tag",
+			args:     []string{"prev", "open"},
+			wantCode: 1,
+			wantOut:  []string{previewOpenUsage},
+		},
+		{
+			name:     "preview info takes only a tag",
+			args:     []string{"preview", "info", "demo", "web"},
+			wantCode: 1,
+			wantOut:  []string{previewInfoUsage},
+		},
+		{
 			name:     "unknown preview subcommand",
 			args:     []string{"preview", "lsit"},
 			wantCode: 1,
-			wantOut:  []string{"Unknown preview subcommand: lsit", "Available subcommands: list, up, down"},
+			wantOut:  []string{"Unknown preview subcommand: lsit", previewUsage},
 		},
 		{
 			name:     "usage advertises the ported preview subcommands",
 			args:     nil,
 			wantCode: 1,
-			wantOut:  []string{"bif preview list", "bif preview up <branch>", "bif preview down <tag>"},
+			wantOut:  []string{"bif preview list", "bif prev ls", "bif preview up <branch>", "bif preview down <tag>", "bif preview open <tag> [app]", "bif preview info <tag>"},
 		},
 	}
 	for _, tc := range tests {
@@ -258,8 +270,7 @@ func TestNoBifrostServerDependency(t *testing.T) {
 	// Without these the test would pass against an empty directory, or against
 	// a status.go renamed out of the scan, which is exactly the failure mode a
 	// guard like this dies of.
-	// complete.go is named because it is the one other file that touches the
-	// preview seam: `bif preview down <TAB>` completes live tags. It does so
+	// complete.go is named because it completes live preview tags. It does so
 	// through the previewAPI value run() threads in, never by importing the
 	// client, and this is what keeps that true.
 	for _, required := range []string{"main.go", "status.go", "promote.go", "complete.go", bifrostClientExempt} {

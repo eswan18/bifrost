@@ -11,7 +11,7 @@
 //
 // This file is scanned by TestNoBifrostServerDependency like every other
 // non-preview file here, so it may not import internal/previewclient or
-// net/http. `preview down`'s tag lookup therefore goes through the previewAPI
+// net/http. Live tag and app lookups therefore go through the previewAPI
 // seam run() already threads in — completion borrows preview's connection, it
 // does not open one of its own.
 package main
@@ -91,7 +91,7 @@ func completeCmd(ctx context.Context, args []string, stdout io.Writer, dial func
 // type it, and offering it would advertise an interface this package is free
 // to change. It is absent from the usage text and from the unknown-command
 // listing for the same reason — see TestCompleteIsHidden.
-var topLevelCommands = []string{"status", "promote", "preview", "completion"}
+var topLevelCommands = []string{"status", "promote", "preview", "prev", "completion"}
 
 // flagGroup is one flag and its aliases. Grouping them is what makes "already
 // given" mean the flag rather than the spelling: `bif status --verbose <TAB>`
@@ -111,7 +111,7 @@ var (
 )
 
 // previewTagTimeout bounds the ONE network call any completion is allowed to
-// make (see previewTags). A var rather than a const so the tests can prove the
+// make (see previewNames). A var rather than a const so the tests can prove the
 // bound is applied without waiting for it, exactly as buildLookupTimeout is.
 //
 // The value is chosen from what a keystroke can afford, not from what the
@@ -159,8 +159,7 @@ func completions(ctx context.Context, words []string, dial func() previewAPI) []
 }
 
 // candidatesAt returns everything valid in the position after typed, before
-// the prefix filter. prefix is passed in only so the one networked branch can
-// see that it is being asked for a flag and skip the call.
+// the prefix filter. A flag prefix lets preview commands skip live name lookups.
 func candidatesAt(ctx context.Context, typed []string, prefix string, dial func() previewAPI) []string {
 	if len(typed) == 0 {
 		return topLevelCommands
@@ -170,7 +169,7 @@ func candidatesAt(ctx context.Context, typed []string, prefix string, dial func(
 		return appsAndFlags(typed[1:], statusFlags)
 	case "promote":
 		return appsAndFlags(typed[1:], promoteFlags)
-	case "preview":
+	case "preview", "prev":
 		return previewCandidates(ctx, typed[1:], prefix, dial)
 	case "completion":
 		if len(typed) == 1 {
@@ -230,7 +229,7 @@ func unusedFlags(typed []string, groups []flagGroup) []string {
 // previewCandidates completes below `bif preview`.
 func previewCandidates(ctx context.Context, typed []string, prefix string, dial func() previewAPI) []string {
 	if len(typed) == 0 {
-		return []string{"list", "up", "down"}
+		return []string{"list", "ls", "up", "down", "open", "info"}
 	}
 	switch typed[0] {
 	case "up":
@@ -246,7 +245,18 @@ func previewCandidates(ctx context.Context, typed []string, prefix string, dial 
 		return unusedFlags(rest, previewUpFlags)
 	case "down":
 		return previewDownCandidates(ctx, typed[1:], prefix, dial)
-	case "list":
+	case "open", "info":
+		if strings.HasPrefix(prefix, "-") {
+			return nil
+		}
+		if len(typed) == 1 {
+			return previewNames(ctx, dial, "")
+		}
+		if typed[0] == "open" && len(typed) == 2 && typed[1] != "" && !strings.HasPrefix(typed[1], "-") {
+			return previewNames(ctx, dial, typed[1])
+		}
+		return nil
+	case "list", "ls":
 		// `bif preview list` takes nothing and refuses leftovers.
 		return nil
 	default:
@@ -254,8 +264,7 @@ func previewCandidates(ctx context.Context, typed []string, prefix string, dial 
 	}
 }
 
-// previewDownCandidates completes below `bif preview down`, and is the only
-// position in this file that may touch the network.
+// previewDownCandidates completes below `bif preview down`.
 //
 // The tag is asked for exactly once: after one non-flag token is on the line
 // the tag has been given (previewDownCmd takes exactly one), and after that
@@ -267,11 +276,10 @@ func previewDownCandidates(ctx context.Context, typed []string, prefix string, d
 	if strings.HasPrefix(prefix, "-") || slices.ContainsFunc(typed, func(w string) bool { return !strings.HasPrefix(w, "-") }) {
 		return flags
 	}
-	return append(previewTags(ctx, dial), flags...)
+	return append(previewNames(ctx, dial, ""), flags...)
 }
 
-// previewTags asks bifrost for the live preview tags, the same read `bif
-// preview list` makes, and returns nothing at all if anything goes wrong.
+// previewNames asks for all live tags, or for one tag's app names.
 //
 // Completing tags is worth a network call because they are branch-derived and
 // awkward to type; it is worth it only if it can never make Tab feel stuck or
@@ -285,16 +293,23 @@ func previewDownCandidates(ctx context.Context, typed []string, prefix string, d
 //     stdout is the candidate list.
 //   - a recover, because "any error at all" includes the client panicking. An
 //     operator's Tab is not the place to find out.
-func previewTags(ctx context.Context, dial func() previewAPI) (tags []string) {
+func previewNames(ctx context.Context, dial func() previewAPI, tag string) (names []string) {
 	defer func() {
 		if recover() != nil {
-			tags = nil
+			names = nil
 		}
 	}()
 
 	ctx, cancel := context.WithTimeout(ctx, previewTagTimeout)
 	defer cancel()
 
+	if tag != "" {
+		rec, err := dial().Get(ctx, tag)
+		if err != nil {
+			return nil
+		}
+		return previewApps(rec)
+	}
 	records, err := dial().List(ctx)
 	if err != nil {
 		return nil
